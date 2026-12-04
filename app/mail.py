@@ -48,6 +48,10 @@ from email.message import EmailMessage
 from .brand import BRAND_FROM_NAME
 
 RESEND_API_URL = "https://api.resend.com/emails"
+# Resend (behind Cloudflare) rejects API calls with a 403 error code 1010
+# when the request carries no valid User-Agent, so direct urllib calls
+# must send a product agent instead of urllib's Python-urllib default.
+RESEND_USER_AGENT = "Quick-IMG-Convert/1.0"
 # Resend's sender that needs no domain verification; the owner sets
 # resend_from to their own verified domain sender when ready.
 DEFAULT_RESEND_FROM = "onboarding@resend.dev"
@@ -195,6 +199,7 @@ def _send_via_resend(settings: dict, to_email: str, subject: str, body: str,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "User-Agent": RESEND_USER_AGENT,
         },
         method="POST",
     )

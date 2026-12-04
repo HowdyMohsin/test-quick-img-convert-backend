@@ -203,6 +203,23 @@ def test_send_mail_sync_posts_to_resend(monkeypatch):
     assert payload["attachments"][0]["content"] != ""
 
 
+def test_send_mail_sync_resend_sends_user_agent(monkeypatch):
+    # Resend rejects API calls with 403 error code 1010 when the request
+    # has no valid User-Agent, so the call must carry a product agent
+    # instead of urllib's Python-urllib default.
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return _FakeResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    mail.send_mail_sync("user@example.com", "Subject", "hello",
+                        email_settings=RESEND_SETTINGS)
+    assert seen["headers"]["user-agent"] == "Quick-IMG-Convert/1.0"
+    assert "python-urllib" not in seen["headers"]["user-agent"].lower()
+
+
 def test_send_mail_sync_resend_omits_optional_fields(monkeypatch):
     seen = {}
 
