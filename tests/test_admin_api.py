@@ -51,6 +51,51 @@ def test_dashboard_returns_kpi_shape(client):
     assert body["disabled_pair_alerts"][0]["pair_slug"] == "heic-to-jpg"
 
 
+def test_dashboard_and_report_counts_exclude_unverified_users(client):
+    """No-unverified rule: dashboard/reports count verified users only.
+
+    Seeds one extra unverified user (created today, never verified) next
+    to the fixture's one verified user; every user count must still be 1.
+    """
+    from test_auth import db_write
+
+    def _seed_pending(s):
+        from app.models import User
+
+        s.add(User(
+            email="pending@example.com",
+            display_name="Pending User",
+            plan="free",
+            banned=False,
+            email_verified_at=None,
+        ))
+
+    db_write(client.db_path, _seed_pending)
+    login_super(client)
+
+    resp = client.get("/admin/dashboard")
+    assert resp.status_code == 200, resp.text
+    kpis = resp.json()["kpis"]
+    assert kpis["users"] == 1
+    assert kpis["new_users_today"] == 1
+
+    resp = client.get("/admin/reports")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["funnel"]["free"] == 1
+
+    resp = client.get("/admin/reports/funnel")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total_users"] == 1
+    assert body["free_signups_in_range"] == 1
+
+    # The danger export lists real (verified) users only.
+    resp = client.get("/admin/settings/danger/export")
+    assert resp.status_code == 200, resp.text
+    emails = [u["email"] for u in resp.json()["users"]]
+    assert emails == [USER_EMAIL]
+
+
 def test_staff_without_section_permission_gets_403(client):
     login_as(client, STAFF_EMAIL, STAFF_PASSWORD)
     assert client.get("/admin/dashboard").status_code == 200

@@ -618,10 +618,16 @@ async def dashboard(
     start_utc, end_utc = _day_bounds_utc(today, tz)
     month_start = datetime.combine(today.replace(day=1), time.min, tzinfo=timezone.utc)
 
-    total_users = (await db.execute(select(func.count()).select_from(User))).scalar_one()
+    # "No unverified" rule (owner order 2026-12-05): a user is only a
+    # real user once verified, so every user count here counts verified
+    # users only. new_users_today counts by email_verified_at — the
+    # moment the row became a real user — not by created_at.
+    total_users = (await db.execute(
+        select(func.count()).select_from(User).where(User.email_verified_at.is_not(None))
+    )).scalar_one()
     new_users_today = (
         await db.execute(
-            select(func.count()).select_from(User).where(User.created_at >= start_utc)
+            select(func.count()).select_from(User).where(User.email_verified_at >= start_utc)
         )
     ).scalar_one()
     conversions_today = (
@@ -2340,7 +2346,10 @@ async def danger_export(
     admin=Depends(require_admin("settings", "read")),
 ):
     """Full data export (JSON). Password hashes and secrets are excluded."""
-    users = (await db.execute(select(User).limit(10000))).scalars().all()
+    # "No unverified" rule: the export lists real (verified) users only.
+    users = (await db.execute(
+        select(User).where(User.email_verified_at.is_not(None)).limit(10000)
+    )).scalars().all()
     subs = (await db.execute(select(Subscription).limit(10000))).scalars().all()
     requests = (await db.execute(select(PaymentRequest).limit(10000))).scalars().all()
     plans = (await db.execute(select(Plan))).scalars().all()
@@ -2617,9 +2626,13 @@ async def report_overview(
         Event.ts >= start_utc, Event.ts < end_utc,
         Event.owner_type == "anonymous",
     ))).scalar_one()
-    total_users = (await db.execute(select(func.count()).select_from(User))).scalar_one()
+    # "No unverified" rule: funnel user counts are verified users only.
+    total_users = (await db.execute(
+        select(func.count()).select_from(User).where(User.email_verified_at.is_not(None))
+    )).scalar_one()
     free_users = (await db.execute(
-        select(func.count()).select_from(User).where(User.plan == "free")
+        select(func.count()).select_from(User).where(
+            User.plan == "free", User.email_verified_at.is_not(None))
     )).scalar_one()
     paid_subs = (await db.execute(
         select(func.count()).select_from(Subscription).where(
@@ -2826,10 +2839,14 @@ async def report_funnel(
             )
         )
     ).scalar_one()
+    # "No unverified" rule: a free signup counts when the user became
+    # real (verified), so the range is on email_verified_at.
     free_users = (
         await db.execute(
             select(func.count()).select_from(User).where(
-                User.plan == "free", User.created_at >= start_utc, User.created_at < end_utc
+                User.plan == "free",
+                User.email_verified_at >= start_utc,
+                User.email_verified_at < end_utc,
             )
         )
     ).scalar_one()
@@ -2842,7 +2859,10 @@ async def report_funnel(
             )
         )
     ).scalar_one()
-    total_users = (await db.execute(select(func.count()).select_from(User))).scalar_one()
+    # "No unverified" rule: total_users counts verified users only.
+    total_users = (await db.execute(
+        select(func.count()).select_from(User).where(User.email_verified_at.is_not(None))
+    )).scalar_one()
     paid_total = (
         await db.execute(
             select(func.count()).select_from(Subscription).where(
