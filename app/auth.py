@@ -259,12 +259,11 @@ async def _send_verification(db: AsyncSession, user: User) -> None:
 
 
 # ---------------------------------------------------------------- email OTP
-# Configurable-length verification codes (the register flow sends the
-# OTP code only — no verification link on register, owner order
-# 2026-12-05) and reset codes. The lengths are
-# admin settings (site_settings rows otp_verification_length /
-# otp_reset_length, defaults 6 / 8, valid range 4-12) — never env vars,
-# never hard-coded. The expiry is an admin setting too
+# Verification codes (the register flow sends the OTP code only — no
+# verification link on register, owner order 2026-12-05) and reset
+# codes. The lengths are FIXED (owner order 2026-12-05): verification
+# codes are 6 digits, reset codes are 8 digits — never env vars,
+# never admin settings. The expiry is an admin setting
 # (otp_expiry_minutes, default 10, valid range 1-60), shared by both
 # code types. Only the SHA-256 hash is stored; one active code
 # per user; 5 failed attempts voids the code. Sending
@@ -272,10 +271,8 @@ async def _send_verification(db: AsyncSession, user: User) -> None:
 # breaks registration — the caller reports otp_sent so the UI knows.
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_COOLDOWN_SECONDS = 60
-OTP_LENGTH_MIN = 4
-OTP_LENGTH_MAX = 12
-OTP_VERIFICATION_LENGTH_DEFAULT = 6
-OTP_RESET_LENGTH_DEFAULT = 8
+OTP_VERIFICATION_LENGTH = 6
+OTP_RESET_LENGTH = 8
 OTP_EXPIRY_MIN = 1
 OTP_EXPIRY_MAX = 60
 OTP_EXPIRY_MINUTES_DEFAULT = 10
@@ -284,30 +281,6 @@ OTP_EXPIRY_MINUTES_DEFAULT = 10
 def _otp_code(length: int) -> str:
     """A digits-only code of exactly ``length`` digits (0-9)."""
     return f"{secrets.randbelow(10 ** length):0{length}d}"
-
-
-async def _otp_length_setting(db: AsyncSession, key: str, default: int) -> int:
-    """Effective OTP length: the stored admin setting, or ``default``
-    when unset, unreadable or out of range (the admin PATCH rejects
-    out-of-range values, so this is only a safety net)."""
-    row = await db.get(SiteSetting, key)
-    if row is None or row.value is None:
-        return default
-    try:
-        n = int(row.value)
-    except (TypeError, ValueError):
-        return default
-    return n if OTP_LENGTH_MIN <= n <= OTP_LENGTH_MAX else default
-
-
-async def otp_verification_length(db: AsyncSession) -> int:
-    return await _otp_length_setting(
-        db, "otp_verification_length", OTP_VERIFICATION_LENGTH_DEFAULT)
-
-
-async def otp_reset_length(db: AsyncSession) -> int:
-    return await _otp_length_setting(
-        db, "otp_reset_length", OTP_RESET_LENGTH_DEFAULT)
 
 
 async def otp_expiry_minutes(db: AsyncSession) -> int:
@@ -338,8 +311,8 @@ async def _active_otp(db: AsyncSession, user: User, purpose: str = "verify") -> 
 async def _issue_otp(db: AsyncSession, user: User,
                      length: int | None = None) -> tuple[str, bool]:
     """Create a fresh code (invalidating any earlier unused one) and
-    email it. Returns (code, sent). ``length`` is the configured
-    verification length; callers pass the value they already read so
+    email it. Returns (code, sent). ``length`` is the fixed
+    verification length (6); callers pass the value they already read so
     the code they report matches the code that was emailed."""
     old = await db.execute(
         select(EmailOtp).where(
@@ -351,7 +324,7 @@ async def _issue_otp(db: AsyncSession, user: User,
     for row in old.scalars().all():
         row.used_at = _now()
     if length is None:
-        length = await otp_verification_length(db)
+        length = OTP_VERIFICATION_LENGTH
     code = _otp_code(length)
     expiry = await otp_expiry_minutes(db)
     db.add(EmailOtp(
@@ -387,7 +360,7 @@ async def _issue_reset_otp(db: AsyncSession, user: User,
     code for the user. The code is NEVER returned to the caller — the
     only way to get it is the email. Returns (code, sent); sending is
     best-effort (mail.send_mail returns False without SMTP) and never
-    raises. ``length`` is the configured reset length (see _issue_otp)."""
+    raises. ``length`` is the fixed reset length (8, see _issue_otp)."""
     old = await db.execute(
         select(EmailOtp).where(
             EmailOtp.user_id == user.id,
@@ -398,7 +371,7 @@ async def _issue_reset_otp(db: AsyncSession, user: User,
     for row in old.scalars().all():
         row.used_at = _now()
     if length is None:
-        length = await otp_reset_length(db)
+        length = OTP_RESET_LENGTH
     code = _otp_code(length)
     expiry = await otp_expiry_minutes(db)
     db.add(EmailOtp(
@@ -577,9 +550,9 @@ async def register(
     # 2026-12-05: no verification link on register). The frontend
     # shows the OTP screen after registration; the account is usable
     # once the code is verified (and login blocks unverified accounts
-    # until then). code_length is the configured verification length,
+    # until then). code_length is the fixed verification length (6),
     # so the frontend renders the right number of input boxes.
-    code_length = await otp_verification_length(db)
+    code_length = OTP_VERIFICATION_LENGTH
     otp_sent = False
     if get_settings().require_email_verification:
         # An email failure must NEVER 500 register (2026-12-05: a
@@ -654,10 +627,10 @@ async def login(
     # no session is created — instead a fresh code is emailed and the
     # frontend shows the OTP screen for this email; after POST
     # /v1/auth/verify-otp succeeds the user is signed in. code_length
-    # is the configured verification length, so the frontend renders
+    # is the fixed verification length (6), so the frontend renders
     # the right number of input boxes.
     if get_settings().require_email_verification and user.email_verified_at is None:
-        length = await otp_verification_length(db)
+        length = OTP_VERIFICATION_LENGTH
         await _issue_otp(db, user, length)
         raise api_error(403, "email_not_verified",
                         f"Please verify your email first. We sent a {length}-digit code to your email.",
@@ -801,7 +774,7 @@ async def forgot_password(
         raise api_error(403, "account_banned",
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
-    length = await otp_reset_length(db)
+    length = OTP_RESET_LENGTH
     expiry = await otp_expiry_minutes(db)
     _code, sent = await _issue_reset_otp(db, user, length)
     return {
@@ -825,12 +798,12 @@ async def reset_password(
     if record is None or record.used_at is not None or (ensure_aware(record.expires_at) or _now()) <= _now():
         raise api_error(400, "invalid_token",
                         "This reset link is invalid or has expired.",
-                        "Request a new reset link.")
+                        "Request a new reset code.")
     user = await db.get(User, record.user_id)
     if user is None or user.deleted_at is not None:
         raise api_error(400, "invalid_token",
                         "This reset link is invalid or has expired.",
-                        "Request a new reset link.")
+                        "Request a new reset code.")
     record.used_at = _now()
     user.password_hash = passwords.hash_password(body.password)
     await db.commit()
@@ -916,7 +889,7 @@ async def resend_verification(
                         "Wait a minute and try again.")
     await _send_verification(db, user)
     return {"message": "Verification email sent.",
-            "code_length": await otp_verification_length(db)}
+            "code_length": OTP_VERIFICATION_LENGTH}
 
 
 class VerifyOtpBody(BaseModel):
@@ -945,8 +918,7 @@ async def verify_otp(
     ``remember_me``), and the user is returned — this is the step that
     lets a login blocked by ``email_not_verified`` through. Wrong /
     expired / exhausted codes return a clear 400, never a 500. The
-    code length is the configured verification length (admin setting,
-    default 6)."""
+    code length is the fixed verification length (6)."""
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
     rate_limit_or_429(ip_key(request, "verify-otp"), 10, 900, "verification code")
@@ -961,7 +933,7 @@ async def verify_otp(
         raise api_error(403, "account_banned",
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
-    length = await otp_verification_length(db)
+    length = OTP_VERIFICATION_LENGTH
     if len(code) != length or not code.isdigit():
         raise api_error(400, "invalid_code",
                         f"Enter the {length}-digit code we sent to your email.",
@@ -1007,8 +979,7 @@ async def verify_reset_otp(
     (sent to the user by email). On success the code is consumed and a
     60-minute reset token is issued for POST /v1/auth/reset-password.
     Error shapes mirror verify-otp (invalid_code / expired_code /
-    too_many_attempts). The code length is the configured reset length
-    (admin setting, default 8)."""
+    too_many_attempts). The code length is the fixed reset length (8)."""
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
     rate_limit_or_429(ip_key(request, "verify-reset-otp"), 10, 900, "verification code")
@@ -1023,7 +994,7 @@ async def verify_reset_otp(
         raise api_error(403, "account_banned",
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
-    length = await otp_reset_length(db)
+    length = OTP_RESET_LENGTH
     if len(code) != length or not code.isdigit():
         raise api_error(400, "invalid_code",
                         f"Enter the {length}-digit code we sent to your email.",
@@ -1068,7 +1039,7 @@ async def resend_otp(
     require_csrf(request, session)
     rate_limit_or_429(ip_key(request, "resend-otp"), 5, 3600, "verification code")
     email = normalize_email(body.email)
-    length = await otp_verification_length(db)
+    length = OTP_VERIFICATION_LENGTH
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if user is None or user.deleted_at is not None:
         # Do not reveal whether the email has an account.

@@ -54,8 +54,8 @@ class Settings:
     # verification link + an OTP code by email; login blocks an
     # unverified account (403 email_not_verified) until the code is
     # verified; forgot-password sends a reset code by email. The code
-    # lengths are admin settings (otp_verification_length /
-    # otp_reset_length, defaults 6 / 8, range 4-12). Email
+    # lengths are FIXED (owner order 2026-12-05): verification 6 digits,
+    # reset 8 digits. Email
     # settings live ONLY in the admin panel (site_settings table,
     # app/mail.py): Resend (HTTPS API) first when its key is set,
     # otherwise SMTP. There are no SMTP_*/RESEND_* env vars.

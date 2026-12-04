@@ -1,13 +1,15 @@
-"""Admin-configurable OTP code lengths (owner order 2026-12-04).
+"""Fixed OTP code lengths (owner order 2026-12-05).
 
-The verification and reset code lengths are admin settings
-(otp_verification_length / otp_reset_length, defaults 6 / 8, valid
-range 4-12, DB only, no env vars). The generated code has exactly the
-configured length (digits only), every response that leads to an OTP
-screen carries code_length, and no message hard-codes a digit count.
+Verification codes are ALWAYS 6 digits and reset codes ALWAYS
+8 digits — hard-coded in app.auth (OTP_VERIFICATION_LENGTH /
+OTP_RESET_LENGTH). There is no length setting any more: stale
+site_settings rows for the old keys are ignored, every response that
+leads to an OTP screen carries the fixed code_length, and the verify
+endpoints reject any other length.
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
@@ -15,15 +17,18 @@ from test_auth import VALID_PASSWORD, csrf, db_write, env_client, post, register
 from test_otp_captcha import _seed_otp, _set_otp_created
 
 
-def _set_otp_length(client, key, value):
+def _seed_stale_length_rows(client):
+    """Leftover rows from before the removal — must be ignored."""
     def _fn(s):
         from app.models import SiteSetting
 
-        row = s.get(SiteSetting, key)
-        if row is None:
-            s.add(SiteSetting(key=key, value=value))
-        else:
-            row.value = value
+        for key, value in (("otp_verification_length", 8),
+                           ("otp_reset_length", 4)):
+            row = s.get(SiteSetting, key)
+            if row is None:
+                s.add(SiteSetting(key=key, value=value))
+            else:
+                row.value = value
     db_write(client.db_path, _fn)
 
 
@@ -38,15 +43,30 @@ def _user_id(client, email):
     return out[0]
 
 
-def test_issue_otp_uses_configured_length(env_client, monkeypatch):
+def _seed_reset_otp(client, user_id, code="12345678"):
+    from app.passwords import hash_token
+
+    def _fn(s):
+        from app.models import EmailOtp
+
+        s.add(EmailOtp(
+            user_id=user_id,
+            purpose="reset",
+            code_hash=hash_token(code),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ))
+    db_write(client.db_path, _fn)
+
+
+def test_issue_otp_uses_fixed_lengths(env_client, monkeypatch):
     from app import auth
     from app.deps import get_sessionmaker
     from app.models import User
     from sqlalchemy import select
 
     assert register(env_client).status_code == 200
-    _set_otp_length(env_client, "otp_verification_length", 8)
-    _set_otp_length(env_client, "otp_reset_length", 4)
+    # Even with stale length rows in the DB, the lengths stay fixed.
+    _seed_stale_length_rows(env_client)
 
     async def fake_send(db, key, to_email, subject, body, html_body=None, **values):
         return True
@@ -62,8 +82,8 @@ def test_issue_otp_uses_configured_length(env_client, monkeypatch):
             return v_code, r_code
 
     v_code, r_code = asyncio.run(_run())
-    assert len(v_code) == 8 and v_code.isdigit()
-    assert len(r_code) == 4 and r_code.isdigit()
+    assert len(v_code) == 6 and v_code.isdigit()
+    assert len(r_code) == 8 and r_code.isdigit()
 
 
 def test_code_length_in_register_login_forgot(env_client):
@@ -72,7 +92,7 @@ def test_code_length_in_register_login_forgot(env_client):
     assert resp.status_code == 200, resp.text
     assert resp.json()["code_length"] == 6
     # Login is blocked for the unverified account and reports the
-    # configured verification length.
+    # fixed verification length.
     from app.main import create_app
 
     fresh = TestClient(create_app())
@@ -83,7 +103,7 @@ def test_code_length_in_register_login_forgot(env_client):
     assert r.json()["code_length"] == 6
     assert "6-digit" in r.json()["error"]["message"]
     assert "qic_session" not in r.cookies
-    # Forgot reports the configured reset length — never the code.
+    # Forgot reports the fixed reset length — never the code.
     r = post(c, "/v1/auth/forgot-password", {"email": "alice@example.com"})
     assert r.status_code == 200, r.text
     assert r.json()["code_length"] == 8
@@ -91,43 +111,39 @@ def test_code_length_in_register_login_forgot(env_client):
     assert "code" not in r.json()
 
 
-def test_code_length_follows_configured_length(env_client):
+def test_verify_otp_uses_fixed_length(env_client):
     c = env_client
-    _set_otp_length(c, "otp_verification_length", 8)
-    _set_otp_length(c, "otp_reset_length", 4)
-    resp = register(c, email="bob@example.com", password=VALID_PASSWORD, name="Bob")
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["code_length"] == 8
-    from app.main import create_app
-
-    fresh = TestClient(create_app())
-    r = post(fresh, "/v1/auth/login",
-             {"email": "bob@example.com", "password": VALID_PASSWORD})
-    assert r.status_code == 403, r.text
-    assert r.json()["code_length"] == 8
-    assert "8-digit" in r.json()["error"]["message"]
-    r = post(c, "/v1/auth/forgot-password", {"email": "bob@example.com"})
-    assert r.status_code == 200, r.text
-    assert r.json()["code_length"] == 4
-    assert "4-digit" in r.json()["message"]
-
-
-def test_verify_otp_uses_configured_length(env_client):
-    c = env_client
-    _set_otp_length(c, "otp_verification_length", 8)
     assert register(c).status_code == 200
-    # A 6-digit code is rejected with the configured 8-digit wording.
+    # A 7-digit code is rejected with the fixed 6-digit wording.
     r = post(c, "/v1/auth/verify-otp",
+             {"email": "alice@example.com", "code": "1234567"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == "invalid_code"
+    assert "6-digit" in r.json()["error"]["message"]
+    # A 6-digit seeded code verifies.
+    _seed_otp(c, _user_id(c, "alice@example.com"), code="123456")
+    r = post(c, "/v1/auth/verify-otp",
+             {"email": "alice@example.com", "code": "123456"})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+
+
+def test_verify_reset_otp_uses_fixed_length(env_client):
+    c = env_client
+    assert register(c).status_code == 200
+    # A 6-digit code is rejected with the fixed 8-digit wording.
+    r = post(c, "/v1/auth/verify-reset-otp",
              {"email": "alice@example.com", "code": "123456"})
     assert r.status_code == 400, r.text
     assert r.json()["error"]["code"] == "invalid_code"
     assert "8-digit" in r.json()["error"]["message"]
-    # An 8-digit seeded code verifies.
-    _seed_otp(c, _user_id(c, "alice@example.com"), code="12345678")
-    r = post(c, "/v1/auth/verify-otp",
+    # An 8-digit seeded reset code verifies.
+    _seed_reset_otp(c, _user_id(c, "alice@example.com"), code="12345678")
+    r = post(c, "/v1/auth/verify-reset-otp",
              {"email": "alice@example.com", "code": "12345678"})
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
+    assert r.json()["reset_token"]
 
 
 def test_resend_endpoints_include_code_length(env_client):

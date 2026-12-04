@@ -73,8 +73,8 @@ def test_patch_expiry_validation(client):
                         json={"otp_expiry_minutes": 25}, headers=headers)
     assert resp.status_code == 200, resp.text
     assert resp.json()["otp_expiry_minutes"] == 25
-    # Out of range (both ends) is a clear 400, same pattern as
-    # invalid_otp_length — and the stored value is untouched.
+    # Out of range (both ends) is a clear 400, and the stored value
+    # is untouched.
     for bad in (0, 61, -5, 120):
         resp = client.patch("/admin/settings/email",
                             json={"otp_expiry_minutes": bad}, headers=headers)

@@ -152,8 +152,10 @@ def test_admin_email_settings_editable_in_panel(client, monkeypatch):
     assert body["resend"] == {"resend_api_key": "", "resend_from": ""}
     assert body["smtp_password_set"] is False
     assert body["resend_api_key_set"] is False
-    assert body["otp_verification_length"] == 6
-    assert body["otp_reset_length"] == 8
+    # OTP lengths are FIXED (owner order 2026-12-05): no length keys
+    # in the GET response any more.
+    assert "otp_verification_length" not in body
+    assert "otp_reset_length" not in body
     # Saving SMTP + Resend settings in the panel stores them, and GET
     # then shows the REAL stored values (owner order: the admin sees
     # his own password, not stars) — so a saved Resend key survives a

@@ -148,9 +148,8 @@ class EmailToken(Base):
 
 class EmailOtp(Base):
     """One-time email codes: verification codes (purpose "verify") and
-    password-reset codes (purpose "reset"). The lengths are admin
-    settings (otp_verification_length / otp_reset_length, defaults
-    6 / 8, range 4-12).
+    password-reset codes (purpose "reset"). The lengths are FIXED
+    (owner order 2026-12-05): verification 6 digits, reset 8 digits.
 
     Only the SHA-256 hash of the code is stored. One active code per
     user AND purpose: issuing a new code invalidates any earlier

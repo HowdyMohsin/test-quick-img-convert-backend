@@ -410,8 +410,10 @@ def test_settings_email_placeholders_and_smtp_check_shape(client, monkeypatch):
     assert body["resend"]["resend_from"] == "noreply@example.com"
     assert body["smtp_password_set"] is True
     assert body["resend_api_key_set"] is True
-    assert body["otp_verification_length"] == 6
-    assert body["otp_reset_length"] == 8
+    # OTP lengths are FIXED (owner order 2026-12-05): no length keys
+    # in the GET response any more.
+    assert "otp_verification_length" not in body
+    assert "otp_reset_length" not in body
     assert _read_setting(client, "smtp_host") == "smtp.gmail.com"
     assert _read_setting(client, "resend_api_key") == "re_test_123"
     # A partial save never wipes the other transport: a Resend-only
@@ -451,23 +453,17 @@ def test_settings_email_placeholders_and_smtp_check_shape(client, monkeypatch):
     assert resp.json()["resend"]["resend_api_key"] == "re_test_456"
     assert resp.json()["smtp_password_set"] is True
     assert resp.json()["resend_api_key_set"] is True
-    # OTP lengths: out of range is a clear 400; the edges 4 and 12 save.
+    # OTP lengths are FIXED (owner order 2026-12-05): the old length
+    # fields are ignored — sending them saves nothing and the GET
+    # response never carries length keys.
     resp = client.patch("/admin/settings/email",
-                        json={"otp_verification_length": 3}, headers=headers)
-    assert resp.status_code == 400, resp.text
-    assert resp.json()["error"]["code"] == "invalid_otp_length"
-    resp = client.patch("/admin/settings/email",
-                        json={"otp_reset_length": 13}, headers=headers)
-    assert resp.status_code == 400, resp.text
-    assert resp.json()["error"]["code"] == "invalid_otp_length"
-    resp = client.patch("/admin/settings/email",
-                        json={"otp_verification_length": 4,
-                              "otp_reset_length": 12}, headers=headers)
+                        json={"otp_verification_length": 3,
+                              "otp_reset_length": 13}, headers=headers)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["otp_verification_length"] == 4
-    assert resp.json()["otp_reset_length"] == 12
-    assert _read_setting(client, "otp_verification_length") == 4
-    assert _read_setting(client, "otp_reset_length") == 12
+    assert "otp_verification_length" not in resp.json()
+    assert "otp_reset_length" not in resp.json()
+    assert _read_setting(client, "otp_verification_length") is None
+    assert _read_setting(client, "otp_reset_length") is None
     # Active provider: default smtp; only "smtp" | "resend" accepted
     # (anything else is a clear 400); the value is stored lowercase.
     assert resp.json()["email_provider"] == "smtp"
@@ -547,8 +543,10 @@ def test_email_legacy_rows_hidden_but_used_for_sending(client, monkeypatch):
     assert body["resend"] == {"resend_api_key": "", "resend_from": ""}
     assert body["smtp_password_set"] is False
     assert body["resend_api_key_set"] is False
-    assert body["otp_verification_length"] == 6
-    assert body["otp_reset_length"] == 8
+    # OTP lengths are FIXED (owner order 2026-12-05): no length keys
+    # in the GET response any more.
+    assert "otp_verification_length" not in body
+    assert "otp_reset_length" not in body
     calls = []
 
     def _fake_send(*args, **kwargs):
