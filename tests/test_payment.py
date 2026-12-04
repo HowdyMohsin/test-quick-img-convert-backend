@@ -643,3 +643,125 @@ def test_billing_send_mail_false_without_smtp():
 
     assert asyncio.run(
         billing_send_mail("buyer@example.com", "Subject", "Body")) is False
+
+
+# ------------------------------------------- admin-template wiring (owner order)
+def _capture_template_send(monkeypatch):
+    """Capture auth.send_template_email calls (the routers import it
+    lazily, so patching the attribute on app.auth is picked up)."""
+    from app import auth
+
+    calls = []
+
+    async def fake_send(db, key, to_email, subject, body, html_body=None,
+                        attachment=None, **values):
+        calls.append({"key": key, "to": to_email, "subject": subject,
+                      "body": body, "html": html_body,
+                      "attachment": attachment, "values": values})
+        return True
+
+    monkeypatch.setattr(auth, "send_template_email", fake_send)
+    return calls
+
+
+def test_manual_submit_uses_payment_submitted_template(client, monkeypatch):
+    calls = _capture_template_send(monkeypatch)
+    r = _submit(client, "TXN-TPL-SUBMIT-1")
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1
+    assert calls[0]["key"] == "payment_submitted"
+    assert calls[0]["to"] == "buyer@example.com"
+    assert calls[0]["values"]["plan"] == "Basic"
+    assert calls[0]["values"]["reference"] == "TXN-TPL-SUBMIT-1"
+    assert "1120" in str(calls[0]["values"]["amount"])
+
+
+def test_admin_approve_uses_payment_approved_template_with_receipt(client, monkeypatch):
+    calls = _capture_template_send(monkeypatch)
+    r = _submit(client, "TXN-TPL-APPROVE-1")
+    assert r.status_code == 200, r.text
+    req_id = r.json()["id"]
+    calls.clear()  # the submit itself sends payment_submitted
+    r = client.post(f"/admin/payments/requests/{req_id}/approve",
+                    json={"admin_note": "verified"})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1
+    assert calls[0]["key"] == "payment_approved"
+    assert calls[0]["to"] == "buyer@example.com"
+    assert calls[0]["values"]["receipt_no"] == r.json()["receipt_no"]
+    assert calls[0]["attachment"] is not None
+    assert calls[0]["attachment"][0].startswith("receipt-QIC-2026-")
+    assert calls[0]["attachment"][0].endswith(".pdf")
+
+
+def test_admin_reject_uses_payment_rejected_template(client, monkeypatch):
+    calls = _capture_template_send(monkeypatch)
+    r = _submit(client, "TXN-TPL-REJECT-1")
+    assert r.status_code == 200, r.text
+    req_id = r.json()["id"]
+    calls.clear()  # the submit itself sends payment_submitted
+    r = client.post(f"/admin/payments/requests/{req_id}/reject",
+                    json={"reason": "Reference does not match any payment."})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1
+    assert calls[0]["key"] == "payment_rejected"
+    assert calls[0]["values"]["reference"] == "TXN-TPL-REJECT-1"
+    assert calls[0]["values"]["reason"] == "Reference does not match any payment."
+
+
+def test_grace_sweep_reminds_past_due_via_template(client, monkeypatch):
+    from app.billing import Subscription
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    calls = _capture_template_send(monkeypatch)
+    # user-3 (pro@example.com) has no subscriptions yet; a past-due one
+    # still inside its grace period gets the reminder, not an expiry.
+    with Session(ENGINE) as s:
+        s.add(Subscription(user_id="user-3", plan_id="pro",
+                           provider_key="manual_jazzcash", interval="monthly",
+                           status="past_due",
+                           grace_ends_at=utcnow() + timedelta(days=2),
+                           current_period_end=utcnow() + timedelta(days=30)))
+        s.commit()
+
+    async def _run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{DB_PATH}")
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        from app.billing import resolve_models
+        async with maker() as session:
+            return await run_grace_sweep(session, resolve_models())
+
+    result = asyncio.run(_run())
+    assert result["reminded"] >= 1
+    assert any(c["key"] == "past_due" and c["to"] == "pro@example.com"
+               for c in calls)
+
+
+def test_grace_sweep_expires_via_subscription_ended_template(client, monkeypatch):
+    from app.billing import Subscription
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    calls = _capture_template_send(monkeypatch)
+    with Session(ENGINE) as s:
+        sub = Subscription(user_id="user-3", plan_id="pro",
+                           provider_key="manual_jazzcash", interval="monthly",
+                           status="past_due",
+                           grace_ends_at=utcnow() - timedelta(hours=1),
+                           current_period_end=utcnow() - timedelta(days=1))
+        s.add(sub)
+        s.commit()
+        sub_id = sub.id
+
+    async def _run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{DB_PATH}")
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        from app.billing import resolve_models
+        async with maker() as session:
+            return await run_grace_sweep(session, resolve_models())
+
+    result = asyncio.run(_run())
+    assert result["expired"] >= 1
+    with Session(ENGINE) as s:
+        assert s.get(Subscription, sub_id).status == "expired"
+    assert any(c["key"] == "subscription_ended" and c["to"] == "pro@example.com"
+               for c in calls)

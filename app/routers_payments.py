@@ -30,7 +30,7 @@ from app.billing import (
     ApiError, api_error_handler, apply_coupon_to_amount, apply_event,
     client_ip, enforce_rate_limit, err, get_current_user, get_db,
     get_pkr_rate, load_provider_config, next_receipt_no, pkr_amount,
-    price_for_plan, record_coupon_use, resolve_models, send_mail, utcnow,
+    price_for_plan, record_coupon_use, resolve_models, utcnow,
     validate_coupon,
 )
 from app.deps import get_settings
@@ -288,10 +288,20 @@ async def manual_submit(
         f"(reference {reference}) is pending approval.",
         link="/account?tab=plan")
     if getattr(user, "email", None):
-        await send_mail(user.email, "Payment submitted — pending approval",
-                        f"Your {cls.label} payment for the {plan_obj.name} plan "
-                        f"(reference {reference}) was submitted and is pending "
-                        "approval. We will email you once it is reviewed.", db=db)
+        # Owner order: every email type uses its admin-saved template
+        # ("payment_submitted"); the hard-coded copy is only the
+        # fallback when no template is saved.
+        from app.auth import send_template_email  # local, no cycle at runtime
+        amount_text = (f"{display_amount / 100:.2f} USDT"
+                       if cls.key == "manual_usdt" else f"{display_amount} PKR")
+        await send_template_email(
+            db, "payment_submitted", user.email,
+            "Payment submitted — pending approval",
+            f"Your {cls.label} payment for the {plan_obj.name} plan "
+            f"(reference {reference}) was submitted and is pending "
+            "approval. We will email you once it is reviewed.",
+            name=user.display_name or "there", plan=plan_obj.name,
+            reference=reference, amount=amount_text)
     await db.commit()
     return {
         "id": req.id, "status": req.status, "provider": req.provider_key,

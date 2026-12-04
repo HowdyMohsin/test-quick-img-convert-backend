@@ -921,10 +921,17 @@ async def mark_past_due(db, models, sub, notify: bool = True):
                 "payment details within 7 days to keep your plan.",
                 link="/account?tab=plan")
             if user.email:
-                await send_mail(user.email, "Payment failed — 7 days to fix it",
-                                "Your Quick IMG Convert subscription payment did not "
-                                "go through. Please update your payment details "
-                                "within 7 days to keep your plan.", db=db)
+                # Owner order: every email type uses its admin-saved
+                # template ("past_due"); the hard-coded copy below is
+                # only the fallback when no template is saved.
+                from app.auth import send_template_email  # local, no cycle at runtime
+                await send_template_email(
+                    db, "past_due", user.email,
+                    "Payment failed — 7 days to fix it",
+                    "Your Quick IMG Convert subscription payment did not "
+                    "go through. Please update your payment details "
+                    "within 7 days to keep your plan.",
+                    name=user.display_name or "there", plan=sub.plan_id)
     return sub
 
 
@@ -957,9 +964,16 @@ async def expire_subscription(db, models, sub, reason: str = "expired"):
             "Your paid plan has ended and your account is now on the free plan.",
             link="/pricing")
         if user.email:
-            await send_mail(user.email, "Your subscription has ended",
-                            "Your Quick IMG Convert subscription has ended. Your "
-                            "account is now on the free plan.", db=db)
+            # Owner order: every email type uses its admin-saved
+            # template ("subscription_ended"); the hard-coded copy is
+            # only the fallback when no template is saved.
+            from app.auth import send_template_email  # local, no cycle at runtime
+            await send_template_email(
+                db, "subscription_ended", user.email,
+                "Your subscription has ended",
+                "Your Quick IMG Convert subscription has ended. Your "
+                "account is now on the free plan.",
+                name=user.display_name or "there", plan=sub.plan_id)
     await db.flush()
     return sub
 
@@ -1124,12 +1138,18 @@ async def run_grace_sweep(db, models, now: Optional[datetime] = None) -> dict:
                         "before your grace period ends to keep your plan.",
                         link="/account?tab=plan")
                     if user.email:
-                        await send_mail(user.email,
-                                        "Reminder: your payment is past due",
-                                        "Your Quick IMG Convert subscription payment "
-                                        "is still past due. Please update your "
-                                        "payment details before your grace period "
-                                        "ends.", db=db)
+                        # Owner order: every email type uses its
+                        # admin-saved template ("past_due"); the
+                        # hard-coded copy is only the fallback.
+                        from app.auth import send_template_email  # local, no cycle at runtime
+                        await send_template_email(
+                            db, "past_due", user.email,
+                            "Reminder: your payment is past due",
+                            "Your Quick IMG Convert subscription payment "
+                            "is still past due. Please update your "
+                            "payment details before your grace period "
+                            "ends.",
+                            name=user.display_name or "there", plan=sub.plan_id)
                     reminded += 1
         if sub.status == "canceled" and sub.current_period_end is not None:
             end = sub.current_period_end

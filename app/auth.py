@@ -81,24 +81,48 @@ async def get_template(db: AsyncSession, key: str) -> tuple[str, str] | None:
 
 async def send_template_email(
     db: AsyncSession, key: str, to_email: str, fallback_subject: str,
-    fallback_body: str, html_body: str | None = None, **values: object,
+    fallback_body: str, html_body: str | None = None,
+    attachment: tuple[str, bytes] | None = None, **values: object,
 ) -> bool:
-    """Send one templated email. The plain-text body comes from the
-    ``email_templates`` DB row (admin-editable) or the fallback; when
-    ``html_body`` is given it is sent as the HTML alternative alongside
-    the plain-text version."""
+    """Send one templated email from the ADMIN-saved template.
+
+    The template (subject + body) comes from the ``email_templates``
+    DB row the owner edits in the admin panel (Settings -> Email
+    templates); placeholders (``{code}`` ``{name}`` ``{plan}``
+    ``{reference}`` ``{amount}`` ``{reason}`` ``{date}`` ``{link}``
+    ...) are replaced. When the saved body contains HTML it is sent
+    as the HTML part (with a tag-stripped plain-text version
+    alongside); a plain-text saved body is sent as plain text only.
+    The hard-coded designed HTML (``html_body``, built by the caller
+    from ``app.email_html``) is ONLY the fallback: it is sent when no
+    template row exists for ``key`` or the saved body is blank, so
+    mail never goes out empty — and it is never sent when an admin
+    template exists. A blank saved subject falls back to
+    ``fallback_subject``. An ``attachment`` (e.g. the receipt PDF)
+    rides along with whichever body is sent."""
     tpl = await get_template(db, key)
-    if tpl is not None:
-        subject, body = mail.render_template(tpl[0], tpl[1], **values)
+    site_url = get_settings().site_url.rstrip("/")
+    if tpl is not None and (tpl[1] or "").strip():
+        raw_subject, raw_body = tpl
+        subject = raw_subject if (raw_subject or "").strip() else fallback_subject
+        subject, body = mail.render_template(subject, raw_body, **values)
+        body = body.replace("{site_url}", site_url)
+        if mail.body_looks_like_html(body):
+            html_body = body
+            body = mail.html_to_text(body)
+        else:
+            html_body = None
     else:
         subject, body = mail.render_template(fallback_subject, fallback_body, **values)
-    site_url = get_settings().site_url.rstrip("/")
-    body = body.replace("{site_url}", site_url)
+        body = body.replace("{site_url}", site_url)
+        # html_body stays as the caller passed it: the designed-HTML
+        # fallback, used only because no admin template is saved.
     # Email settings come from the admin panel (DB), never the
     # environment — load them here so every OTP/notice email uses the
     # settings the owner just saved.
     email_settings = await mail.load_email_settings(db)
     return await mail.send_mail(to_email, subject, body, html_body=html_body,
+                                attachment=attachment,
                                 email_settings=email_settings)
 
 
@@ -335,8 +359,9 @@ async def _issue_otp(db: AsyncSession, user: User,
 async def _issue_reset_otp(db: AsyncSession, user: User,
                            length: int | None = None) -> tuple[str, bool]:
     """Mint a password-reset code (purpose "reset"), store only its
-    SHA-256 hash, and email it to the user (designed HTML + plain-text
-    fallback). Issuing a new code invalidates any earlier unused reset
+    SHA-256 hash, and email it to the user (the admin-saved template;
+    the designed HTML is only the fallback when no template is saved).
+    Issuing a new code invalidates any earlier unused reset
     code for the user. The code is NEVER returned to the caller — the
     only way to get it is the email. Returns (code, sent); sending is
     best-effort (mail.send_mail returns False without SMTP) and never
@@ -715,7 +740,8 @@ async def forgot_password(
     body: ForgotBody, request: Request, db: AsyncSession = Depends(get_db),
 ):
     """Forgot password (owner order 2026-12-04 — real email OTP): the
-    reset code is emailed to the user (designed HTML + plain text) and
+    reset code is emailed to the user (the admin-saved template; the
+    designed HTML is only the fallback when no template is saved) and
     is NEVER returned in the response. Unknown / deleted / Google-only
     emails get 400 ``account_not_found`` so the frontend knows not to
     advance; banned accounts get 403. Per-email hourly rate limits
@@ -811,6 +837,16 @@ async def verify_email(
             return {"message": "Your email address has been changed."}
         user.email_verified_at = _now()
         await db.commit()
+        # Welcome email (owner order: every email type uses its
+        # admin-saved template): sent once when the email is verified —
+        # the account is ready at this point. Best-effort, like the
+        # other sends here; a mail failure never blocks verification.
+        await send_template_email(
+            db, "welcome", user.email,
+            "Welcome to Quick IMG Convert",
+            "Hi {name},\n\nWelcome to Quick IMG Convert. Your account is ready — you get 25 free conversions every day.\n\nHappy converting!",
+            name=user.display_name or "there",
+        )
         return {"message": "Your email is verified."}
     raise api_error(400, "invalid_token",
                     "This verification link is invalid or has expired.",

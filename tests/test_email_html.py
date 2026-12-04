@@ -1,9 +1,10 @@
-"""Designed OTP email HTML + SMTP-only admin surface tests.
+"""Designed OTP email HTML + admin-panel email surface tests.
 
-The OTP emails (verification code + reset code) are sent as designed
-HTML (built in code) with the DB template body as the plain-text
-fallback. SMTP is the only mail setup: the admin panel reports the
-environment values read-only and no longer stores SMTP in the DB.
+The OTP callers still pass the designed HTML (built in code) to
+``send_template_email`` as the FALLBACK — it is only sent when no
+admin template row exists for that email type (see
+test_admin_template_send.py); when an admin-saved template exists,
+that template is what the user receives.
 """
 
 import asyncio
@@ -36,6 +37,9 @@ def test_render_otp_email_html_shell():
 
 
 def test_issue_otp_sends_designed_html(env_client, monkeypatch):
+    # The caller passes the designed HTML to send_template_email as
+    # the fallback (it is only actually sent when no admin template
+    # row exists for verify_otp — see test_admin_template_send.py).
     from app import auth
     from app.deps import get_sessionmaker
     from app.models import User
@@ -69,6 +73,8 @@ def test_issue_otp_sends_designed_html(env_client, monkeypatch):
 
 
 def test_issue_reset_otp_emails_code_and_never_returns_it_in_response(env_client, monkeypatch):
+    # As above: the designed HTML is passed as the fallback argument;
+    # send_template_email decides whether it is actually sent.
     from app import auth
     from app.deps import get_sessionmaker
     from app.models import User

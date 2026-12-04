@@ -20,7 +20,12 @@ All sending is synchronous, executed in a thread (via
 ``asyncio.to_thread``) so the async API never blocks. Templates are
 rendered from the ``email_templates`` table with ``{name} {plan}
 {reference} {amount} {reason} {date} {link} {code}`` placeholders; the
-seed data supplies the default copy.
+seed data supplies the default copy. The row the owner saves in the
+admin panel IS the email that goes out: when its body contains HTML
+it is sent as the HTML part (with a tag-stripped plain-text version
+alongside); a plain-text body is sent as plain text only. The
+hard-coded designed HTML (``app.email_html``) is only a fallback for
+a missing or blank template row, so mail never goes out empty.
 
 Callers pass the settings explicitly (``email_settings=...``, loaded
 with :func:`load_email_settings` from a DB session they already have),
@@ -32,7 +37,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html as _html
 import json
+import re
 import smtplib
 import urllib.error
 import urllib.request
@@ -65,6 +72,38 @@ def render_template(subject: str, body: str, **values: object) -> tuple[str, str
             return "{" + key + "}"
 
     return subject.format_map(_SafeDict(mapping)), body.format_map(_SafeDict(mapping))
+
+
+_HTML_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+
+
+def body_looks_like_html(body: str) -> bool:
+    """True when the body contains an HTML tag (``<p>``, ``<div>``,
+    ``<a href=...>`` ...). A stray ``<`` in plain text (``5 < 10``) does
+    not count — a tag must start with a letter right after ``<``."""
+    return bool(_HTML_TAG_RE.search(body or ""))
+
+
+def html_to_text(html: str) -> str:
+    """Plain-text rendering of a small HTML body: ``<br>`` and block
+    closes become newlines, remaining tags are stripped and entities
+    unescaped, so the plain-text part of a multipart email stays
+    readable when the admin's template body is HTML."""
+    text = re.sub(r"(?i)<br\s*/?>", "\n", html or "")
+    text = re.sub(r"(?i)</(p|div|li|tr|h[1-6]|blockquote|section|table)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = _html.unescape(text)
+    lines, blanks = [], 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "":
+            blanks += 1
+            if blanks <= 2:
+                lines.append(line)
+        else:
+            blanks = 0
+            lines.append(line)
+    return "\n".join(lines).strip()
 
 
 async def load_email_settings(db) -> dict:
