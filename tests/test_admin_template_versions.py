@@ -1,7 +1,11 @@
 """Admin email-template versions: update/delete save the old content,
-restore brings it back."""
+restore brings it back. Each version records who changed it (the
+admin's email + role), and the default test email template can never
+be deleted."""
 
-from conftest import csrf_headers, login_super
+import asyncio
+
+from conftest import SUPER_EMAIL, csrf_headers, login_super
 
 
 def _save_template(client, headers, key, subject, body):
@@ -39,6 +43,9 @@ def test_update_saves_version_and_not_when_unchanged(client):
     assert versions[0]["subject"] == "Welcome v1"
     assert versions[0]["body"] == "Hello v1."
     assert versions[0]["created_at"]
+    # The version records who changed it: the signed-in super admin.
+    assert versions[0]["changed_by"] == SUPER_EMAIL
+    assert versions[0]["role"] == "super_admin"
     # The live row holds the new content.
     assert _live_templates(client)["welcome"]["subject"] == "Welcome v2"
     # Saving the identical content again versions nothing.
@@ -68,6 +75,8 @@ def test_delete_saves_version_removes_live_row_and_audits(client):
     assert versions[0]["action"] == "deleted"
     assert versions[0]["subject"] == "Welcome v1"
     assert versions[0]["body"] == "Hello v1."
+    assert versions[0]["changed_by"] == SUPER_EMAIL
+    assert versions[0]["role"] == "super_admin"
     # The delete is in the audit log.
     resp = client.get("/admin/audit?action=email_template")
     assert resp.status_code == 200, resp.text
@@ -138,3 +147,47 @@ def test_missing_key_and_version_return_404(client):
         headers=headers)
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "template_version_not_found"
+
+
+def test_delete_test_email_is_refused_but_updating_it_is_allowed(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    # test_email exists (created here via the normal upsert path).
+    _save_template(client, headers, "test_email", "Test email v1",
+                   "Hello {name}.")
+    assert "test_email" in _live_templates(client)
+    resp = client.delete("/admin/settings/email-templates/test_email",
+                         headers=headers)
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "cannot_delete_default_template"
+    # The template is still there, and no "deleted" version was saved.
+    assert "test_email" in _live_templates(client)
+    assert _versions(client, "test_email").status_code == 404
+    # Updating its content through PATCH is still allowed.
+    _save_template(client, headers, "test_email", "Test email v2",
+                   "Hello again {name}.")
+    assert _live_templates(client)["test_email"]["subject"] == "Test email v2"
+
+
+def test_test_email_is_seeded(client):
+    """app.seed.seed() creates the default test_email template (the
+    client fixture itself does not run the app seed)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models import EmailTemplate
+    from app.seed import seed
+
+    async def _run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{client.db_path}")
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+        async with factory() as db:
+            await seed(db)
+            row = await db.get(EmailTemplate, "test_email")
+            assert row is not None
+            assert row.subject == "Test email — Quick IMG Convert"
+            assert "{name}" in row.body
+            assert "Test email" in row.body
+            assert "Start converting" in row.body
+        await engine.dispose()
+
+    asyncio.run(_run())

@@ -149,6 +149,37 @@ EMAIL_TEMPLATES = [
      "Hi {name},\n\nYour {plan} subscription payment is past due. Please update your payment details within 7 days to keep your plan."),
     ("subscription_ended", "Your subscription has ended — Quick IMG Convert",
      "Hi {name},\n\nYour {plan} subscription has ended. You are now on the Free plan. You can upgrade again any time."),
+    ("test_email", "Test email — Quick IMG Convert",
+     """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test email &mdash; Quick IMG Convert</title></head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;">
+<tr><td align="center" style="padding:28px 16px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;">
+<tr><td align="center" style="background:linear-gradient(135deg, #0a4aa6 0%, #1b78e6 55%, #2b9bff 100%);padding:30px 24px 26px;">
+<img src="https://test-quick-img-convert-frontend.vercel.app/logo-mark.svg" alt="Quick IMG Convert" width="48" height="48" style="display:block;border:0;border-radius:50%;background-color:#ffffff;padding:6px;">
+<div style="color:#ffffff;font-size:22px;font-weight:700;line-height:28px;margin-top:14px;">Quick IMG Convert</div>
+<div style="color:#dbeafe;font-size:13px;line-height:18px;margin-top:6px;">Convert images, RAW, audio, video and PDF &mdash; fast, free and private.</div>
+</td></tr>
+<tr><td align="center" style="padding:32px 32px 8px;">
+<div style="color:#0f172a;font-size:22px;font-weight:700;line-height:28px;">Test email</div>
+<p style="color:#64748b;font-size:15px;line-height:22px;margin:14px 0 0;">Hi {name}, this is a test email from Quick IMG Convert. If you received this, your email settings are working.</p>
+</td></tr>
+<tr><td align="center" style="padding:16px 32px 32px;">
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 auto;"><tr><td align="center" style="background-color:#4f46e5;border-radius:10px;">
+<a href="https://test-quick-img-convert-frontend.vercel.app/" style="display:inline-block;padding:12px 28px;color:#ffffff;font-size:15px;font-weight:700;line-height:20px;text-decoration:none;">Start converting</a>
+</td></tr></table>
+</td></tr>
+<tr><td align="center" style="border-top:1px solid #e2e8f0;padding:18px 24px;">
+<p style="color:#94a3b8;font-size:12px;line-height:18px;margin:0;">Quick IMG Convert &middot; <a href="mailto:support@quickimgconvert.com" style="color:#4f46e5;text-decoration:none;">support@quickimgconvert.com</a> &middot; <a href="https://test-quick-img-convert-frontend.vercel.app/privacy-policy" style="color:#4f46e5;text-decoration:none;">Privacy Policy</a></p>
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>"""),
 ]
 
 SITE_SETTINGS = {

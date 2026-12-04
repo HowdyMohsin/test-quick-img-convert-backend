@@ -282,6 +282,8 @@ else:  # pragma: no cover - core models not present yet
         body: Mapped[str] = mapped_column(Text, nullable=False, default="")
         version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
         action: Mapped[str] = mapped_column(String(20), nullable=False, default="updated")
+        changed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+        role: Mapped[str | None] = mapped_column(String(32), nullable=True)
         created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     class Plan(Base):
@@ -1713,13 +1715,15 @@ async def _next_template_version(db, key: str) -> int:
 
 
 async def _save_template_version(db, key: str, subject: str, body: str,
-                                 action: str) -> int:
+                                 action: str, changed_by=None, role=None) -> int:
     """Append the given template content as a version row. Returns its
-    per-key version number. Rows are append-only, never modified."""
+    per-key version number. Rows are append-only, never modified.
+    ``changed_by`` is the admin's email and ``role`` their admin role
+    at the time the version was saved."""
     version = await _next_template_version(db, key)
     db.add(EmailTemplateVersion(
         template_key=key, subject=subject, body=body,
-        version=version, action=action))
+        version=version, action=action, changed_by=changed_by, role=role))
     return version
 
 
@@ -1730,6 +1734,8 @@ def _version_dict(row) -> dict:
         "action": row.action,
         "subject": row.subject,
         "body": row.body,
+        "changed_by": row.changed_by,
+        "role": row.role,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -1854,7 +1860,8 @@ async def patch_email_settings(
                     if "body" in (item or {}) else row.body
                 if new_subject != row.subject or new_body != row.body:
                     await _save_template_version(
-                        db, key, row.subject, row.body, "updated")
+                        db, key, row.subject, row.body, "updated",
+                        admin.email, getattr(admin, "role", None))
                 if "subject" in (item or {}):
                     row.subject = item["subject"]
                 if "body" in (item or {}):
@@ -1938,14 +1945,21 @@ async def delete_email_template(
 ):
     """Delete one email template. Its current content is saved as a
     version (action "deleted") FIRST, so it can be restored from the
-    Settings Email tab. The delete is written to the audit log."""
+    Settings Email tab. The delete is written to the audit log. The
+    default test email template can never be deleted."""
+    if key == "test_email":
+        raise admin_error(
+            400, "cannot_delete_default_template",
+            "The test email template cannot be deleted.",
+            "It is a default template. Edit its content instead.")
     row = await db.get(EmailTemplate, key)
     if row is None:
         raise admin_error(
             404, "template_not_found",
             f"No email template '{key}'.",
             "Choose an existing template.")
-    await _save_template_version(db, key, row.subject, row.body, "deleted")
+    await _save_template_version(db, key, row.subject, row.body, "deleted",
+                                 admin.email, getattr(admin, "role", None))
     await db.delete(row)
     await audit_log_write(
         db, admin.email, "settings.email_template.delete", key,
@@ -2003,7 +2017,8 @@ async def restore_email_template_version(
         before = {"subject": live.subject, "body": live.body}
         if live.subject != version_row.subject or live.body != version_row.body:
             await _save_template_version(
-                db, key, live.subject, live.body, "updated")
+                db, key, live.subject, live.body, "updated",
+                admin.email, getattr(admin, "role", None))
         live.subject = version_row.subject
         live.body = version_row.body
         db.add(live)

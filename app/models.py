@@ -472,7 +472,10 @@ class EmailTemplateVersion(Base):
     Written BEFORE a template is overwritten (action "updated") or
     deleted (action "deleted"), so the old version can be recovered
     from the Settings Email tab. ``version`` is a per-key sequence
-    starting at 1; rows are append-only, never modified.
+    starting at 1; rows are append-only, never modified. ``changed_by``
+    is the admin's email and ``role`` their admin role (e.g.
+    "super_admin") at the time the version was saved, so the Settings
+    list can show who changed the template.
     """
     __tablename__ = "email_template_versions"
     __table_args__ = (
@@ -486,6 +489,8 @@ class EmailTemplateVersion(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     action: Mapped[str] = mapped_column(String(20), nullable=False)
+    changed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
