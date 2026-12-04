@@ -99,32 +99,47 @@ async def send_template_email(
     mail never goes out empty — and it is never sent when an admin
     template exists. A blank saved subject falls back to
     ``fallback_subject``. An ``attachment`` (e.g. the receipt PDF)
-    rides along with whichever body is sent."""
-    tpl = await get_template(db, key)
-    site_url = get_settings().site_url.rstrip("/")
-    if tpl is not None and (tpl[1] or "").strip():
-        raw_subject, raw_body = tpl
-        subject = raw_subject if (raw_subject or "").strip() else fallback_subject
-        subject, body = mail.render_template(subject, raw_body, **values)
-        body = body.replace("{site_url}", site_url)
-        if mail.body_looks_like_html(body):
-            html_body = body
-            body = mail.html_to_text(body)
+    rides along with whichever body is sent.
+
+    NEVER raises (2026-12-05, B1): a render failure used to 500 the
+    caller — the render happened here with no try/except, while only
+    the *send* was best-effort — and several callers send mail AFTER
+    ``db.commit()``, so the user saw an error although the change had
+    already happened. Any failure (template lookup, render, settings
+    load, send) is logged (no secrets: never the subject or body —
+    a subject can carry an OTP code) and returns False, so every
+    caller keeps working."""
+    try:
+        tpl = await get_template(db, key)
+        site_url = get_settings().site_url.rstrip("/")
+        if tpl is not None and (tpl[1] or "").strip():
+            raw_subject, raw_body = tpl
+            subject = raw_subject if (raw_subject or "").strip() else fallback_subject
+            subject, body = mail.render_template(subject, raw_body, **values)
+            body = body.replace("{site_url}", site_url)
+            if mail.body_looks_like_html(body):
+                html_body = body
+                body = mail.html_to_text(body)
+            else:
+                html_body = None
         else:
-            html_body = None
-    else:
-        subject, body = mail.render_template(fallback_subject, fallback_body, **values)
-        body = body.replace("{site_url}", site_url)
-        # html_body stays as the caller passed it: the designed-HTML
-        # fallback, used only because no admin template is saved.
-    # Email settings come from the admin panel (DB), never the
-    # environment — load them here so every OTP/notice email uses the
-    # settings the owner just saved.
-    email_settings = await mail.load_email_settings(db)
-    return await mail.send_mail(to_email, subject, body, html_body=html_body,
-                                attachment=attachment,
-                                email_settings=email_settings,
-                                template_key=key)
+            subject, body = mail.render_template(fallback_subject, fallback_body, **values)
+            body = body.replace("{site_url}", site_url)
+            # html_body stays as the caller passed it: the designed-HTML
+            # fallback, used only because no admin template is saved.
+        # Email settings come from the admin panel (DB), never the
+        # environment — load them here so every OTP/notice email uses the
+        # settings the owner just saved.
+        email_settings = await mail.load_email_settings(db)
+        return await mail.send_mail(to_email, subject, body, html_body=html_body,
+                                    attachment=attachment,
+                                    email_settings=email_settings,
+                                    template_key=key)
+    except Exception:
+        # Never let a mail failure (render included) break the caller.
+        log.exception("send_template_email failed for template=%s to=%s",
+                      key, to_email)
+        return False
 
 
 async def add_notification(
@@ -962,11 +977,26 @@ async def verify_otp(
                         "That code is not correct. Check the email and try again.",
                         "Check the email and try again.")
     record.used_at = _now()
+    # The welcome email is sent ONLY on the first verification: the
+    # link-verify endpoint can only fire once because its token is
+    # single-use; the OTP code path has no such token, so the guard
+    # here is "was not already verified before this call" — a second
+    # verify-otp with another live code must not send a second welcome.
+    # Best-effort via send_template_email (never raises), so mail can
+    # never 500 the verify.
+    was_verified = user.email_verified_at is not None
     user.email_verified_at = _now()
     await db.commit()
     token, _sess = await create_session(db, user, request, body.remember_me)
     set_session_cookie(response, token, body.remember_me)
     _adopt_device_uploads(request, user)
+    if not was_verified:
+        await send_template_email(
+            db, "welcome", user.email,
+            "Welcome to Quick IMG Convert",
+            "Hi {name},\n\nWelcome to Quick IMG Convert. Your account is ready — you get 25 free conversions every day.\n\nHappy converting!",
+            name=user.display_name or "there",
+        )
     return {"ok": True, "message": "Your email is verified.",
             "user": _public_user(user)}
 

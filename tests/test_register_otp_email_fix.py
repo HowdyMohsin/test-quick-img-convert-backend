@@ -14,6 +14,11 @@ substitutes only bare ``{name}`` placeholders and leaves every other
 brace untouched, so a template body carrying CSS braces can never
 raise again; (3) register catches any OTP-mail failure and still
 returns 200 with ``otp_sent=false`` (the user can use Resend OTP).
+Owner order 2026-12-05 02:16: the "(click to copy)" hint itself is
+removed entirely from the OTP emails (text + <style> block) — the
+current templates carry neither. The tests below still feed the OLD
+poisoned row (with the <style> block) to ``render_template`` on
+purpose: a DB row saved before the re-fill must not crash anything.
 """
 
 import asyncio

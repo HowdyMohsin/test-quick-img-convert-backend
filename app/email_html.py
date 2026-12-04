@@ -6,16 +6,14 @@ password reset code). The plain-text body still comes from the
 HTML is built in code so the design stays identical for both emails.
 
 Email-safe: table layout + inline styles only, no <style> block, no
-external CSS, no web fonts. There used to be one small <style> block
-in <head> carrying a :hover rule for the "(click to copy)" hint; it
-was removed 2026-12-05 because the saved DB templates are rendered
-with ``str.format_map``-style substitution and the CSS braces
-(``.otp-copy { color:#1e40af; }``) were parsed as a format specifier
-and 500ed register. The hint keeps its blue inline style; the hover
-underline is dropped (it never worked reliably in email clients
-anyway). No literal ``{`` or ``}`` may appear in a template body
-again — see ``app.mail.render_template``. The top band is the login
-page's blue gradient
+external CSS, no web fonts. There used to be a "(click to copy)" hint
+under the code box with a small <style> block carrying its :hover
+rule; both were removed entirely 2026-12-05 (owner order: the hint
+is of no use — email clients block the clipboard anyway — and the
+CSS braces ``.otp-copy { color:#1e40af; }`` were parsed as a format
+specifier and 500ed register). No literal ``{`` or ``}`` may appear
+in a template body again — see ``app.mail.render_template``. The top
+band is the login page's blue gradient
 (#0a4aa6 -> #1b78e6 -> #2b9bff) with the logo mark + "Quick IMG
 Convert"; the code sits in a big centered box (large letter-spaced
 digits, light blue background #eef2ff, dark blue text). The logo is
@@ -37,10 +35,9 @@ def render_otp_email_html(*, title: str, heading: str, intro: str,
     """Full HTML for one OTP email. ``code`` is the digits the user types.
 
     ``expiry_minutes`` is the admin-configured OTP expiry (default 10).
-    The "(click to copy)" line under the code box is a visual affordance
-    only: it has NO onclick / JavaScript / clipboard handler, because
-    email clients strip JavaScript — the code itself stays plain
-    selectable text the user can copy by hand.
+    The code stays plain selectable text the user can copy by hand —
+    there is no copy hint and no JavaScript / clipboard handler,
+    because email clients strip JavaScript.
     """
     site = site_url.rstrip("/")
     # letter-spacing adds space after the last digit too, which would
@@ -65,7 +62,6 @@ def render_otp_email_html(*, title: str, heading: str, intro: str,
 </td></tr>
 <tr><td align="center" style="padding:20px 32px 8px;">
 <div style="background-color:#eef2ff;border-radius:10px;padding:20px 16px 20px 28px;font-family:'Courier New',Courier,monospace;font-size:34px;font-weight:700;letter-spacing:12px;color:#1e40af;">{code}</div>
-<p style="color:#1e40af;font-size:13px;line-height:19px;margin:12px 0 0;">(click to copy)</p>
 <p style="color:#64748b;font-size:13px;line-height:19px;margin:16px 0 0;">This code expires in {expiry_minutes} minutes.</p>
 </td></tr>
 <tr><td align="center" style="padding:8px 32px 8px;">

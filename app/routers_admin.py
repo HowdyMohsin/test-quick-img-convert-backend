@@ -1874,8 +1874,12 @@ async def patch_legal_settings(
     return after
 
 
-def _validate_template_placeholders(body: str, key: str) -> None:
-    found = set(re.findall(r"\{([a-z_]+)\}", body or ""))
+def _validate_template_placeholders(subject: str, body: str, key: str) -> None:
+    """Reject a template that uses a placeholder outside
+    EMAIL_PLACEHOLDERS — in the SUBJECT as well as the body (2026-12-05,
+    B2: the old check only read the body, so an unknown placeholder in
+    the subject was saved and went out unrendered)."""
+    found = set(re.findall(r"\{([a-z_]+)\}", (subject or "") + "\n" + (body or "")))
     unknown = found - set(EMAIL_PLACEHOLDERS)
     if unknown:
         raise admin_error(
@@ -1883,6 +1887,36 @@ def _validate_template_placeholders(body: str, key: str) -> None:
             f"Template '{key}' uses unknown placeholder(s): {', '.join(sorted(unknown))}.",
             f"Allowed placeholders: {', '.join('{' + p + '}' for p in EMAIL_PLACEHOLDERS)}.",
         )
+
+
+# Sample values for the save-time render check: one for every known
+# placeholder, so a template is rendered exactly as it would go out.
+_TEMPLATE_RENDER_SAMPLES = {
+    "name": "Test User", "plan": "Basic", "reference": "REF-1234",
+    "amount": "$4.00", "reason": "test reason", "date": "2026-12-05",
+    "link": "https://example.com/verify?token=test",
+    "code": "123456", "new_email": "new@example.com",
+    "receipt_no": "QIC-2026-000001", "old_email": "old@example.com",
+    "expiry_minutes": "10", "site_url": "https://example.com",
+}
+
+
+def _check_template_renders(subject: str, body: str, key: str) -> None:
+    """Save-time render check (2026-12-05, B2): render the subject +
+    body with sample placeholder values exactly as send time would.
+    If rendering raises, the template is unrenderable and the save is
+    rejected with 422 — a poisoned template must never reach the DB
+    again (that is how a bad body 500ed register: the old validator
+    could not see CSS braces and never rendered anything at save
+    time)."""
+    try:
+        mail.render_template(subject or "", body or "", **_TEMPLATE_RENDER_SAMPLES)
+    except Exception:
+        raise admin_error(
+            422, "unrenderable_template",
+            f"Template '{key}' cannot be rendered — check its subject and body for broken braces or placeholders.",
+            "Fix the template text and save again.",
+        ) from None
 
 
 async def _next_template_version(db, key: str) -> int:
@@ -2019,7 +2053,10 @@ async def patch_email_settings(
             key = (item or {}).get("key")
             if not key:
                 continue
-            _validate_template_placeholders((item or {}).get("body", ""), key)
+            _validate_template_placeholders(
+                (item or {}).get("subject", ""), (item or {}).get("body", ""), key)
+            _check_template_renders(
+                (item or {}).get("subject", ""), (item or {}).get("body", ""), key)
             row = await db.get(EmailTemplate, key)
             if row is None:
                 db.add(EmailTemplate(

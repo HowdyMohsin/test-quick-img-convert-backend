@@ -116,7 +116,8 @@ def test_issue_otp_uses_configured_expiry(env_client, monkeypatch):
     assert "It expires in 25 minutes." in calls[0]["body"]
     assert "{expiry_minutes}" not in calls[0]["body"]
     # And the designed-HTML fallback _issue_otp passes to
-    # send_template_email carries the same expiry + the copy hint.
+    # send_template_email carries the same expiry — and NO copy hint
+    # (owner order 2026-12-05: "(click to copy)" removed entirely).
     html_calls = []
 
     async def fake_send(db, key, to_email, subject, body, html_body=None, **values):
@@ -127,7 +128,8 @@ def test_issue_otp_uses_configured_expiry(env_client, monkeypatch):
     asyncio.run(_run())
     assert len(html_calls) == 1
     assert "expires in 25 minutes" in (html_calls[0] or "")
-    assert "(click to copy)" in (html_calls[0] or "")
+    assert "(click to copy)" not in (html_calls[0] or "")
+    assert "<style" not in (html_calls[0] or "")
 
 
 def test_issue_reset_otp_uses_configured_expiry(env_client, monkeypatch):
@@ -163,7 +165,8 @@ def test_issue_reset_otp_uses_configured_expiry(env_client, monkeypatch):
     asyncio.run(_run())
     assert len(html_calls) == 1
     assert "expires in 45 minutes" in (html_calls[0] or "")
-    assert "(click to copy)" in (html_calls[0] or "")
+    assert "(click to copy)" not in (html_calls[0] or "")
+    assert "<style" not in (html_calls[0] or "")
 
 
 def test_forgot_password_message_uses_configured_expiry(env_client):
