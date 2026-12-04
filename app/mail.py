@@ -39,6 +39,7 @@ import asyncio
 import base64
 import html as _html
 import json
+import logging
 import re
 import smtplib
 import urllib.error
@@ -46,6 +47,8 @@ import urllib.request
 from email.message import EmailMessage
 
 from .brand import BRAND_FROM_NAME
+
+log = logging.getLogger(__name__)
 
 RESEND_API_URL = "https://api.resend.com/emails"
 # Resend (behind Cloudflare) rejects API calls with a 403 error code 1010
@@ -276,16 +279,32 @@ def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None
 
 async def send_mail(to_email: str, subject: str, body: str, html_body: str | None = None,
                    attachment: tuple[str, bytes] | None = None, *,
-                   email_settings: dict | None = None) -> bool:
+                   email_settings: dict | None = None,
+                   template_key: str | None = None) -> bool:
     """Best-effort async send. Returns False (never raises) when mail is
     not configured or delivery fails, so auth flows are not blocked by
-    a mail outage; the caller logs the failure."""
-    if mail_via(email_settings) is None:
+    a mail outage; the caller logs the failure.
+
+    Every failure is logged here at ERROR level with the full detail
+    (provider, recipient, template key, provider error text and
+    traceback) so a failed send can be diagnosed from the server
+    (Render) logs alone — the user-facing message stays generic.
+    Only the error is logged: never a credential, the subject or the
+    body (a subject can carry an OTP code)."""
+    via = mail_via(email_settings)
+    if via is None:
+        log.error(
+            "email send failed: email is not configured "
+            "(no active provider) to=%s template=%s",
+            to_email, template_key or "-")
         return False
     try:
         await asyncio.to_thread(send_mail_sync, to_email, subject, body,
                                 html_body, attachment,
                                 email_settings=email_settings)
         return True
-    except Exception:
+    except Exception as exc:
+        log.error(
+            "email send failed via=%s to=%s template=%s: %s",
+            via, to_email, template_key or "-", exc, exc_info=True)
         return False

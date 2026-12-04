@@ -123,7 +123,8 @@ async def send_template_email(
     email_settings = await mail.load_email_settings(db)
     return await mail.send_mail(to_email, subject, body, html_body=html_body,
                                 attachment=attachment,
-                                email_settings=email_settings)
+                                email_settings=email_settings,
+                                template_key=key)
 
 
 async def add_notification(

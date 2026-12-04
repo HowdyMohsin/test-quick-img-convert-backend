@@ -13,6 +13,8 @@ in-memory SQLite database.
 import asyncio
 import io
 import json
+import logging
+import smtplib
 import urllib.error
 
 import pytest
@@ -316,6 +318,83 @@ def test_send_mail_sync_smtp_raises_when_host_missing():
 
 
 # ------------------------------------------------------- settings loading
+
+def test_send_mail_resend_failure_logs_full_error(caplog, monkeypatch):
+    # A Resend 403 (e.g. the testing-limit validation) must be
+    # diagnosable from the server logs alone: the log record carries
+    # the provider, the HTTP status, the provider's error text, the
+    # recipient and the template key — while the send still returns
+    # False and the user-facing message stays generic.
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", {},
+            io.BytesIO(b'{"message": "You can only send testing emails '
+                       b'to your own email address"}'))
+
+    monkeypatch.setattr("urllib.request.urlopen", boom)
+    with caplog.at_level(logging.ERROR, logger="app.mail"):
+        result = asyncio.run(mail.send_mail(
+            "user@example.com", "Hi", "body",
+            email_settings=RESEND_SETTINGS, template_key="test_email"))
+    assert result is False
+    errors = [r for r in caplog.records
+              if r.levelno == logging.ERROR and r.name == "app.mail"]
+    assert errors, "expected an ERROR log record for the failed send"
+    text = errors[-1].getMessage()
+    assert "resend" in text
+    assert "403" in text
+    assert "You can only send testing emails" in text
+    assert "user@example.com" in text
+    assert "test_email" in text
+    # The traceback is attached (exc_info), so the Render log shows
+    # where the failure came from.
+    assert errors[-1].exc_info is not None
+
+
+def test_send_mail_smtp_failure_logs_full_error(caplog, monkeypatch):
+    class _FailingSMTP(_FakeSMTP):
+        def send_message(self, msg):
+            raise smtplib.SMTPException(
+                "SMTP error (550): mailbox unavailable")
+
+    monkeypatch.setattr("smtplib.SMTP", _FailingSMTP)
+    monkeypatch.setattr("smtplib.SMTP_SSL", _FailingSMTP)
+    with caplog.at_level(logging.ERROR, logger="app.mail"):
+        result = asyncio.run(mail.send_mail(
+            "user@example.com", "Hi", "body",
+            email_settings=SMTP_ONLY, template_key="verify_otp"))
+    assert result is False
+    errors = [r for r in caplog.records
+              if r.levelno == logging.ERROR and r.name == "app.mail"]
+    assert errors
+    text = errors[-1].getMessage()
+    assert "smtp" in text
+    assert "550" in text
+    assert "user@example.com" in text
+    assert "verify_otp" in text
+    assert errors[-1].exc_info is not None
+
+
+def test_send_mail_not_configured_logs_error(caplog):
+    with caplog.at_level(logging.ERROR, logger="app.mail"):
+        result = asyncio.run(mail.send_mail("a@b.c", "Hi", "body"))
+    assert result is False
+    errors = [r for r in caplog.records
+              if r.levelno == logging.ERROR and r.name == "app.mail"]
+    assert errors
+    assert "not configured" in errors[-1].getMessage()
+
+
+def test_send_mail_success_logs_no_error(caplog, monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda req, timeout=None: _FakeResponse())
+    with caplog.at_level(logging.ERROR, logger="app.mail"):
+        result = asyncio.run(mail.send_mail(
+            "user@example.com", "Hi", "body",
+            email_settings=RESEND_SETTINGS, template_key="test_email"))
+    assert result is True
+    assert [r for r in caplog.records if r.name == "app.mail"] == []
+
 
 def test_load_email_settings_reads_db_rows():
     settings = asyncio.run(_load({

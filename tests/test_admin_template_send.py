@@ -69,9 +69,10 @@ def _capture(monkeypatch):
     calls = []
 
     async def fake_send(to_email, subject, body, html_body=None, attachment=None,
-                        *, email_settings=None):
+                        *, email_settings=None, template_key=None):
         calls.append({"to": to_email, "subject": subject, "body": body,
-                      "html": html_body, "attachment": attachment})
+                      "html": html_body, "attachment": attachment,
+                      "template_key": template_key})
         return True
 
     monkeypatch.setattr("app.mail.send_mail", fake_send)

@@ -27,7 +27,7 @@ def _capture(monkeypatch):
     calls = []
 
     async def fake_send(to_email, subject, body, html_body=None, attachment=None,
-                        *, email_settings=None):
+                        *, email_settings=None, template_key=None):
         calls.append({"to": to_email, "subject": subject, "body": body,
                       "html": html_body})
         return True
