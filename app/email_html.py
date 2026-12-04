@@ -5,12 +5,16 @@ password reset code). The plain-text body still comes from the
 ``email_templates`` DB rows (admin-editable in the admin panel); this
 HTML is built in code so the design stays identical for both emails.
 
-Email-safe: table layout + inline styles only, no external CSS, no
-web fonts — except one small <style> block in <head> that carries the
-single :hover rule for the "(click to copy)" hint (inline styles
-cannot do :hover; the hint is a visual affordance only — email
-clients strip JavaScript, so there is deliberately NO onclick /
-clipboard handler anywhere in this HTML). The top band is the login
+Email-safe: table layout + inline styles only, no <style> block, no
+external CSS, no web fonts. There used to be one small <style> block
+in <head> carrying a :hover rule for the "(click to copy)" hint; it
+was removed 2026-12-05 because the saved DB templates are rendered
+with ``str.format_map``-style substitution and the CSS braces
+(``.otp-copy { color:#1e40af; }``) were parsed as a format specifier
+and 500ed register. The hint keeps its blue inline style; the hover
+underline is dropped (it never worked reliably in email clients
+anyway). No literal ``{`` or ``}`` may appear in a template body
+again — see ``app.mail.render_template``. The top band is the login
 page's blue gradient
 (#0a4aa6 -> #1b78e6 -> #2b9bff) with the logo mark + "Quick IMG
 Convert"; the code sits in a big centered box (large letter-spaced
@@ -45,7 +49,7 @@ def render_otp_email_html(*, title: str, heading: str, intro: str,
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} &mdash; {BRAND_NAME}</title>
-<style>.otp-copy{{color:#1e40af;text-decoration:none;}}.otp-copy:hover{{text-decoration:underline;}}</style></head>
+</head>
 <body style="margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;">
 <tr><td align="center" style="padding:28px 16px;">
@@ -61,7 +65,7 @@ def render_otp_email_html(*, title: str, heading: str, intro: str,
 </td></tr>
 <tr><td align="center" style="padding:20px 32px 8px;">
 <div style="background-color:#eef2ff;border-radius:10px;padding:20px 16px 20px 28px;font-family:'Courier New',Courier,monospace;font-size:34px;font-weight:700;letter-spacing:12px;color:#1e40af;">{code}</div>
-<p class="otp-copy" style="color:#1e40af;font-size:13px;line-height:19px;margin:12px 0 0;">(click to copy)</p>
+<p style="color:#1e40af;font-size:13px;line-height:19px;margin:12px 0 0;">(click to copy)</p>
 <p style="color:#64748b;font-size:13px;line-height:19px;margin:16px 0 0;">This code expires in {expiry_minutes} minutes.</p>
 </td></tr>
 <tr><td align="center" style="padding:8px 32px 8px;">

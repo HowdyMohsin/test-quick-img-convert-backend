@@ -70,15 +70,28 @@ EMAIL_PROVIDERS = ("smtp", "resend")
 DEFAULT_EMAIL_PROVIDER = "smtp"
 
 
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
 def render_template(subject: str, body: str, **values: object) -> tuple[str, str]:
-    """Substitute ``{placeholder}`` values; unknown placeholders stay put."""
+    """Substitute ``{placeholder}`` values; unknown placeholders stay put.
+
+    Only bare ``{name}`` placeholders are substituted — every other
+    brace is left untouched. Template bodies are admin-editable and
+    may legitimately contain literal braces (e.g. a CSS rule such as
+    ``.otp-copy { color:#1e40af; }``); the old ``str.format_map``
+    implementation parsed those as replacement fields and raised
+    ``ValueError: Invalid format specifier`` — which 500ed register
+    (2026-12-05) because the saved verify_otp template carried a
+    ``<style>`` block. This must never raise for brace content again.
+    """
     mapping = {k: "" if v is None else str(v) for k, v in values.items()}
 
-    class _SafeDict(dict):
-        def __missing__(self, key):
-            return "{" + key + "}"
+    def _sub(text: str) -> str:
+        return _PLACEHOLDER_RE.sub(
+            lambda m: mapping.get(m.group(1), m.group(0)), text or "")
 
-    return subject.format_map(_SafeDict(mapping)), body.format_map(_SafeDict(mapping))
+    return _sub(subject), _sub(body)
 
 
 _HTML_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")

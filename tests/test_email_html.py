@@ -33,21 +33,23 @@ def test_render_otp_email_html_shell():
     assert "If you didn" in html and "ignore this email" in html
     assert "support@quickimgconvert.com" in html
     # "(click to copy)" sits between the code box and the expiry line,
-    # blue, underlined on hover — and it is a visual affordance only:
+    # blue via an INLINE style — and it is a visual affordance only:
     # NO JavaScript / onclick / clipboard handler anywhere (email
     # clients strip JavaScript, so a true one-tap copy cannot run
     # inside the sent email; the code stays plain selectable text).
+    # There is deliberately NO <style> block any more (2026-12-05:
+    # the CSS braces in the <style> block were parsed as a format
+    # specifier by render_template and 500ed register) and no hover
+    # underline — it never worked reliably in email clients anyway.
     assert "(click to copy)" in html
     assert html.index("123456") < html.index("(click to copy)") \
         < html.index("expires in 10 minutes")
     assert "onclick" not in html.lower() and "<script" not in html.lower()
-    assert ".otp-copy" in html and ".otp-copy:hover" in html
-    assert "text-decoration:underline" in html.replace(" ", "")
-    # Email-safe: inline styles plus the ONE small <style> block that
-    # carries the :hover rule (inline styles cannot do :hover); no
-    # external CSS, no <link>.
+    assert 'style="color:#1e40af' in html
+    assert "<style" not in html
+    assert ".otp-copy" not in html
+    # Email-safe: inline styles only; no external CSS, no <link>.
     assert "<link" not in html
-    assert html.count("<style") == 1
     # A custom expiry renders in the expiry line.
     custom = render_otp_email_html(
         title="Verify your email", heading="Verify your email",

@@ -582,7 +582,17 @@ async def register(
     code_length = await otp_verification_length(db)
     otp_sent = False
     if get_settings().require_email_verification:
-        _otp_code, otp_sent = await _issue_otp(db, user, code_length)
+        # An email failure must NEVER 500 register (2026-12-05: a
+        # template render error in _issue_otp turned every register
+        # into a 500). The account and the OTP row are already
+        # created; if the mail fails the user just uses Resend OTP.
+        try:
+            _otp_code, otp_sent = await _issue_otp(db, user, code_length)
+        except Exception:
+            log.exception(
+                "register: OTP email failed for %s; account created, "
+                "user can use Resend OTP", email)
+            otp_sent = False
     return {
         "user": _public_user(user),
         "email_verified": False,
