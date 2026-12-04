@@ -12,7 +12,7 @@ import asyncio
 from fastapi.testclient import TestClient
 
 from test_auth import VALID_PASSWORD, csrf, db_write, env_client, post, register  # noqa: F401
-from test_otp_captcha import _seed_otp, _set_otp_created, _set_token_created
+from test_otp_captcha import _seed_otp, _set_otp_created
 
 
 def _set_otp_length(client, key, value):
@@ -137,7 +137,8 @@ def test_resend_endpoints_include_code_length(env_client):
     r = post(c, "/v1/auth/resend-otp", {"email": "alice@example.com"})
     assert r.status_code == 200, r.text
     assert r.json()["code_length"] == 6
-    _set_token_created(c, seconds_ago=61)
+    # Registration creates no verify token any more (OTP only), so the
+    # link resend works at once — no token to age past the cooldown.
     r = post(c, "/v1/auth/resend-verification", {})
     assert r.status_code == 200, r.text
     assert r.json()["code_length"] == 6

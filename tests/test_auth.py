@@ -173,6 +173,29 @@ def test_register_login_me_logout(env_client):
     assert c.get("/v1/me").status_code == 401
 
 
+def test_register_sends_otp_only_no_verification_link(env_client):
+    # Owner order 2026-12-05: the account is created via OTP only —
+    # register sends the verify_otp code email and NO verify_email
+    # link email. The link send creates an EmailToken (kind "verify");
+    # the OTP send creates an EmailOtp (purpose "verify"). No SMTP in
+    # this harness, so this asserts on the rows, not the mail itself.
+    c = env_client
+    r = register(c)
+    assert r.status_code == 200, r.text
+    # otp_sent is False here (no mail provider in the harness), so
+    # the rows — not the flag — prove which email was issued.
+
+    def _count(s):
+        from app.models import EmailOtp, EmailToken
+        return (
+            s.query(EmailOtp).filter_by(purpose="verify").count(),
+            s.query(EmailToken).filter_by(kind="verify").count(),
+        )
+    out = []
+    db_write(c.db_path, lambda s: out.append(_count(s)))
+    assert out[0] == (1, 0)  # one OTP code row, zero verification-link tokens
+
+
 def test_register_duplicate_email(env_client):
     c = env_client
     assert register(c).status_code == 200
@@ -406,16 +429,20 @@ def test_verify_email_flow(env_client):
 def test_resend_verification_no_cooldown_while_off(env_client):
     # Email verification is ON (owner order 2026-12-04): the endpoint
     # sends a fresh verification link email and the 60-second cooldown
-    # applies — registration just created a token, so the first resend
-    # needs the window to pass; after it, a resend works, and the next
-    # immediate one is 429 again.
+    # applies. Registration no longer creates a verify token (owner
+    # order 2026-12-05: OTP only on register), so the FIRST resend
+    # succeeds; the next immediate one is 429; after the window
+    # passes, a resend works again.
     from datetime import datetime, timedelta, timezone
 
     c = env_client
     assert register(c).status_code == 200
     r = post(c, "/v1/auth/resend-verification")
-    assert r.status_code == 429, r.text
-    assert r.json()["error"]["code"] == "resend_cooldown"
+    assert r.status_code == 200, r.text
+
+    r2 = post(c, "/v1/auth/resend-verification")
+    assert r2.status_code == 429, r2.text
+    assert r2.json()["error"]["code"] == "resend_cooldown"
 
     def _age(s):
         from app.models import EmailToken
@@ -425,17 +452,17 @@ def test_resend_verification_no_cooldown_while_off(env_client):
         row.created_at = datetime.now(timezone.utc) - timedelta(seconds=61)
     db_write(c.db_path, _age)
 
-    r2 = post(c, "/v1/auth/resend-verification")
-    assert r2.status_code == 200, r2.text
     r3 = post(c, "/v1/auth/resend-verification")
-    assert r3.status_code == 429, r3.text
+    assert r3.status_code == 200, r3.text
+    r4 = post(c, "/v1/auth/resend-verification")
+    assert r4.status_code == 429, r4.text
 
     def _count(s):
         from app.models import EmailToken
         return s.query(EmailToken).filter_by(kind="verify").count()
     out = []
     db_write(c.db_path, lambda s: out.append(_count(s)))
-    # Registration sent one link; the resend sent one more.
+    # Both tokens came from resends — registration sends no link.
     assert out[0] == 2
 
 

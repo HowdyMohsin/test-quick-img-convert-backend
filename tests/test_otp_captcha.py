@@ -85,23 +85,13 @@ def test_register_skips_otp_when_verification_off(env_client):
     assert out[0] == 1  # one OTP row was created at registration
 
 
-def _set_token_created(client, seconds_ago):
-    def _fn(s):
-        from app.models import EmailToken
-
-        row = (s.query(EmailToken).filter_by(kind="verify")
-               .order_by(EmailToken.created_at.desc()).first())
-        row.created_at = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
-    db_write(client.db_path, _fn)
-
-
 def test_resend_verification_sends_nothing_when_verification_off(env_client):
     # Verification is ON in the code (owner order 2026-12-04): the
     # resend endpoint sends a fresh verification link email (a token
-    # row is created). Registration already created one token — and
-    # its 60-second cooldown has to pass first.
+    # row is created). Registration creates NO verify token any more
+    # (owner order 2026-12-05: OTP only on register), so the first
+    # resend succeeds at once — there is no token to age first.
     assert register(env_client).status_code == 200
-    _set_token_created(env_client, seconds_ago=61)
     resp = post(env_client, "/v1/auth/resend-verification", {})
     assert resp.status_code == 200, resp.text
 
@@ -110,7 +100,7 @@ def test_resend_verification_sends_nothing_when_verification_off(env_client):
         return s.query(EmailToken).filter_by(kind="verify").count()
     out = []
     db_write(env_client.db_path, lambda s: out.append(_count(s)))
-    assert out[0] == 2  # one from registration, one from the resend
+    assert out[0] == 1  # only the resend created a token
 
 
 def test_resend_otp_issues_nothing_when_verification_off(env_client):

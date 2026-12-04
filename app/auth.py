@@ -259,8 +259,9 @@ async def _send_verification(db: AsyncSession, user: User) -> None:
 
 
 # ---------------------------------------------------------------- email OTP
-# Configurable-length verification codes (the register flow sends one
-# alongside the verification link) and reset codes. The lengths are
+# Configurable-length verification codes (the register flow sends the
+# OTP code only — no verification link on register, owner order
+# 2026-12-05) and reset codes. The lengths are
 # admin settings (site_settings rows otp_verification_length /
 # otp_reset_length, defaults 6 / 8, valid range 4-12) — never env vars,
 # never hard-coded. The expiry is an admin setting too
@@ -571,15 +572,16 @@ async def register(
         href="/account",
     )
     # Email verification is ON in the code (owner order 2026-12-04):
-    # the verification link email and the OTP code are sent, so the
-    # frontend shows the OTP screen after registration; the account
-    # is usable once the code is verified (and login blocks unverified
-    # accounts until then). code_length is the configured verification
-    # length, so the frontend renders the right number of input boxes.
+    # the OTP code email is the only verification mail sent on
+    # register — the account is created via OTP only (owner order
+    # 2026-12-05: no verification link on register). The frontend
+    # shows the OTP screen after registration; the account is usable
+    # once the code is verified (and login blocks unverified accounts
+    # until then). code_length is the configured verification length,
+    # so the frontend renders the right number of input boxes.
     code_length = await otp_verification_length(db)
     otp_sent = False
     if get_settings().require_email_verification:
-        await _send_verification(db, user)
         _otp_code, otp_sent = await _issue_otp(db, user, code_length)
     return {
         "user": _public_user(user),
