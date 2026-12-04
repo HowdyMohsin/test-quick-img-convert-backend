@@ -77,7 +77,8 @@ from app.auth import (
     otp_verification_length,
     send_template_email,
 )
-from app.deps import DEFAULT_SITE_URL
+from app.deps import DEFAULT_SITE_URL, get_settings
+from app.quotas import user_owner_key
 from app.pipeline import PLAN_LIMITS
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -110,6 +111,7 @@ _imported = _try_models(
     "PairHealth", "AdEvent", "AdRevenue", "SiteSetting", "EmailTemplate",
     "EmailTemplateVersion",
     "Plan", "AuditLog",
+    "Notification", "Upload", "AuthIdentity", "EmailToken", "EmailOtp",
 )
 
 if _imported is not None:
@@ -129,6 +131,11 @@ if _imported is not None:
     EmailTemplateVersion = _imported["EmailTemplateVersion"]
     Plan = _imported["Plan"]
     AuditLog = _imported["AuditLog"]
+    Notification = _imported["Notification"]
+    Upload = _imported["Upload"]
+    AuthIdentity = _imported["AuthIdentity"]
+    EmailToken = _imported["EmailToken"]
+    EmailOtp = _imported["EmailOtp"]
     Base = _Base  # no fallback tables to create
 else:  # pragma: no cover - core models not present yet
     Base = _Base
@@ -161,6 +168,53 @@ else:  # pragma: no cover - core models not present yet
         last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
         expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
         revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    class Notification(Base):
+        __tablename__ = "notifications"
+        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
+        user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+        kind: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+        title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+        body: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+        href: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+        read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    class Upload(Base):
+        __tablename__ = "uploads"
+        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
+        owner_key: Mapped[str] = mapped_column(String(255), nullable=False)
+        filename: Mapped[str] = mapped_column(String(255), nullable=False)
+        path: Mapped[str] = mapped_column(Text, nullable=False)
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    class AuthIdentity(Base):
+        __tablename__ = "auth_identities"
+        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
+        user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+        provider: Mapped[str] = mapped_column(String(50), nullable=False)
+        subject: Mapped[str] = mapped_column(String(255), nullable=False)
+        email: Mapped[str] = mapped_column(String(255), nullable=False)
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    class EmailToken(Base):
+        __tablename__ = "email_tokens"
+        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
+        user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+        kind: Mapped[str] = mapped_column(String(30), nullable=False)
+        token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+        expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    class EmailOtp(Base):
+        __tablename__ = "email_otps"
+        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
+        user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+        purpose: Mapped[str] = mapped_column(String(30), nullable=False, default="verify")
+        code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+        attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+        expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     class Subscription(Base):
         __tablename__ = "subscriptions"
@@ -1086,6 +1140,129 @@ async def force_signout(
     )
     await db.commit()
     return {"signed_out_sessions": len(sessions)}
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(
+    user_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin=Depends(require_admin("users", "write")),
+    _csrf: bool = Depends(require_csrf),
+):
+    """Permanently delete a regular user and all of their data.
+
+    Cleanup mirrors POST /v1/me/delete (app/main.py): active /
+    past_due / trialing subscriptions are canceled, the user's jobs
+    and uploads are deleted together with their files, and sessions,
+    notifications and auth artifacts are deleted. Then the user row
+    itself is deleted.
+
+    One deliberate difference from /v1/me/delete: that endpoint
+    anonymizes the user row and can therefore keep payment requests
+    (they only reference the user id). A hard row delete cannot keep
+    rows that reference users.id, so payment requests are deleted
+    too — otherwise PostgreSQL would refuse the delete.
+    Admin accounts, and the signed-in admin themself, cannot be
+    deleted this way (403).
+    """
+    user = await _get_user_or_404(db, user_id)
+    if user.email.strip().lower() == admin.email.strip().lower():
+        raise admin_error(
+            403, "cannot_delete_self",
+            "You cannot delete your own admin account.",
+            "Ask another admin to remove this account.",
+        )
+    admin_row = (
+        await db.execute(
+            select(AdminUser).where(func.lower(AdminUser.email) == user.email.strip().lower())
+        )
+    ).scalar_one_or_none()
+    if admin_row is not None:
+        raise admin_error(
+            403, "cannot_delete_admin",
+            "Admin accounts cannot be deleted from the Users section.",
+            "Remove the admin from the Team section instead.",
+        )
+    before = {"email": user.email, "display_name": user.display_name, "plan": user.plan}
+    data_dir = get_settings().data_dir
+    # Cancel any active subscription (rows are kept, like /v1/me/delete).
+    subs = (
+        await db.execute(
+            select(Subscription).where(
+                Subscription.user_id == user.id,
+                Subscription.status.in_(["active", "past_due", "trialing"]),
+            )
+        )
+    ).scalars().all()
+    for sub in subs:
+        sub.status = "canceled"
+        sub.cancel_at_period_end = False
+        db.add(sub)
+    # Jobs + their output files.
+    jobs = (
+        await db.execute(select(Job).where(Job.user_id == user.id))
+    ).scalars().all()
+    for job in jobs:
+        if job.out_path:
+            try:
+                os.remove(os.path.join(data_dir, os.path.basename(job.out_path)))
+            except OSError:
+                pass
+        await db.delete(job)
+    # Uploads + their files (owner_key is "user:<id>", not a FK).
+    uploads = (
+        await db.execute(
+            select(Upload).where(Upload.owner_key == user_owner_key(user.id))
+        )
+    ).scalars().all()
+    for up in uploads:
+        try:
+            os.remove(os.path.join(data_dir, os.path.basename(up.path)))
+        except OSError:
+            pass
+        await db.delete(up)
+    # Everything else that references the user row.
+    sessions = (
+        await db.execute(select(UserSession).where(UserSession.user_id == user.id))
+    ).scalars().all()
+    for s in sessions:
+        await db.delete(s)
+    notifications = (
+        await db.execute(select(Notification).where(Notification.user_id == user.id))
+    ).scalars().all()
+    for n in notifications:
+        await db.delete(n)
+    for model in (AuthIdentity, EmailToken, EmailOtp):
+        rows = (
+            await db.execute(select(model).where(model.user_id == user.id))
+        ).scalars().all()
+        for row in rows:
+            await db.delete(row)
+    # Payment requests reference users.id too; a hard row delete cannot
+    # keep them (unlike /v1/me/delete, which anonymizes the user).
+    pay_requests = (
+        await db.execute(select(PaymentRequest).where(PaymentRequest.user_id == user.id))
+    ).scalars().all()
+    for pr in pay_requests:
+        await db.delete(pr)
+    await audit_log_write(
+        db, admin.email, "users.delete", user.id, before,
+        {
+            "deleted": True,
+            "email": user.email,
+            "subscriptions_canceled": len(subs),
+            "jobs_deleted": len(jobs),
+            "uploads_deleted": len(uploads),
+            "sessions_deleted": len(sessions),
+            "notifications_deleted": len(notifications),
+            "payment_requests_deleted": len(pay_requests),
+        },
+        _client_ip(request),
+    )
+    await db.delete(user)
+    await db.commit()
+    return {"ok": True, "user_id": str(user.id), "email": user.email}
 
 
 @router.patch("/users/{user_id}/notes")
