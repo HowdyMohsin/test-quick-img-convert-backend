@@ -272,6 +272,7 @@ def client():
 
     test_client = TestClient(app, raise_server_exceptions=False)
     test_client.user_id = user_id
+    test_client.db_path = db_path
     yield test_client
     asyncio.run(engine.dispose())
     if os.path.exists(db_path):

@@ -1,20 +1,59 @@
-"""Transactional mail (v5 section 9): SMTP via environment, stdlib only.
+"""Transactional mail (v5 section 9): SMTP + Resend, settings from the
+admin panel (database), stdlib only.
 
-All sending is synchronous smtplib executed in a thread (via
+Email settings live ONLY in the ``site_settings`` table, entered by
+the owner in the admin panel (Settings → Email). There are NO
+environment variables for email: the owner deleted the Render SMTP
+variables, and mail never reads SMTP_* or RESEND_* from the
+environment.
+
+Transport: ONE provider is active at a time (owner order). The
+``email_provider`` admin setting ("smtp" | "resend", default "smtp")
+selects it; mail goes through that provider ONLY — there is no
+fallback. If the active provider is not configured (Resend without a
+key, SMTP without a host), the send fails best-effort (False), it does
+NOT fall back to the other transport. Resend uses its HTTPS API (port
+443 — the one channel Render's free tier does not block); SMTP uses
+the admin-panel settings (STARTTLS on 587).
+
+All sending is synchronous, executed in a thread (via
 ``asyncio.to_thread``) so the async API never blocks. Templates are
 rendered from the ``email_templates`` table with ``{name} {plan}
-{reference} {amount} {reason} {date} {link}`` placeholders; the seed
-data supplies the default copy.
+{reference} {amount} {reason} {date} {link} {code}`` placeholders; the
+seed data supplies the default copy.
+
+Callers pass the settings explicitly (``email_settings=...``, loaded
+with :func:`load_email_settings` from a DB session they already have),
+so there is no global cache and no stale-config risk: the admin panel
+saves settings, and the very next send uses them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import smtplib
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 
 from .brand import BRAND_FROM_NAME
-from .deps import get_settings
+
+RESEND_API_URL = "https://api.resend.com/emails"
+# Resend's sender that needs no domain verification; the owner sets
+# resend_from to their own verified domain sender when ready.
+DEFAULT_RESEND_FROM = "onboarding@resend.dev"
+
+# Every email setting key stored in the site_settings table.
+EMAIL_SETTING_KEYS = (
+    "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+    "smtp_from", "smtp_use_tls", "resend_api_key", "resend_from",
+    "email_provider",
+)
+
+EMAIL_PROVIDERS = ("smtp", "resend")
+DEFAULT_EMAIL_PROVIDER = "smtp"
 
 
 def render_template(subject: str, body: str, **values: object) -> tuple[str, str]:
@@ -28,12 +67,122 @@ def render_template(subject: str, body: str, **values: object) -> tuple[str, str
     return subject.format_map(_SafeDict(mapping)), body.format_map(_SafeDict(mapping))
 
 
-def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None = None,
-                    attachment: tuple[str, bytes] | None = None) -> None:
-    """Send one message with smtplib. Raises on SMTP failure (caller logs)."""
-    settings = get_settings()
+async def load_email_settings(db) -> dict:
+    """Read the admin-panel email settings from the settings table.
+
+    Missing keys come back as None (resend_from defaults to
+    DEFAULT_RESEND_FROM); the port is coerced to int, smtp_use_tls
+    defaults to True, and email_provider defaults to "smtp" (any other
+    stored value is treated as "smtp" — the admin PATCH only ever
+    stores "smtp" or "resend"). Never raises for a bad stored value.
+    Old smtp_* rows stored before the 909a69c cleanup are reused as-is.
+    """
+    from .models import SiteSetting
+
+    settings: dict = {}
+    for key in EMAIL_SETTING_KEYS:
+        row = await db.get(SiteSetting, key)
+        settings[key] = None if row is None else row.value
+    try:
+        settings["smtp_port"] = int(settings.get("smtp_port") or 587)
+    except (TypeError, ValueError):
+        settings["smtp_port"] = 587
+    if settings.get("smtp_use_tls") is None:
+        settings["smtp_use_tls"] = True
+    else:
+        settings["smtp_use_tls"] = bool(settings["smtp_use_tls"])
+    if not (settings.get("resend_from") or "").strip():
+        settings["resend_from"] = DEFAULT_RESEND_FROM
+    provider = (settings.get("email_provider") or "").strip().lower() \
+        if isinstance(settings.get("email_provider"), str) \
+        else DEFAULT_EMAIL_PROVIDER
+    settings["email_provider"] = (
+        provider if provider in EMAIL_PROVIDERS else DEFAULT_EMAIL_PROVIDER)
+    return settings
+
+
+def mail_via(email_settings: dict | None) -> str | None:
+    """Which transport these settings select: "resend", "smtp", or None.
+
+    ONLY the active provider (email_provider, default "smtp") is ever
+    used — a set Resend key does not make mail go via Resend while
+    SMTP is active, and vice versa. None means the active provider is
+    not configured (Resend without a key, SMTP without host/from)."""
+    if not email_settings:
+        return None
+    provider = (email_settings.get("email_provider") or "smtp")
+    if isinstance(provider, str):
+        provider = provider.strip().lower()
+    if provider not in EMAIL_PROVIDERS:
+        provider = "smtp"
+    if provider == "resend":
+        return "resend" if (email_settings.get("resend_api_key") or "").strip() else None
+    if ((email_settings.get("smtp_host") or "").strip()
+            and (email_settings.get("smtp_from") or "").strip()):
+        return "smtp"
+    return None
+
+
+def mail_configured(email_settings: dict | None = None) -> bool:
+    """True when the given settings can send via the ACTIVE provider."""
+    return mail_via(email_settings) is not None
+
+
+def _send_via_resend(settings: dict, to_email: str, subject: str, body: str,
+                     html_body: str | None,
+                     attachment: tuple[str, bytes] | None) -> None:
+    """One message via the Resend HTTPS API. Raises on failure (caller
+    logs). The API key is never included in any error message."""
+    api_key = (settings.get("resend_api_key") or "").strip()
+    if not api_key:
+        raise RuntimeError("Resend is not configured (no API key in the admin panel).")
+    payload: dict = {
+        "from": f"{BRAND_FROM_NAME} <{settings.get('resend_from') or DEFAULT_RESEND_FROM}>",
+        "to": [to_email],
+        "subject": subject,
+        "text": body,
+    }
+    if html_body:
+        payload["html"] = html_body
+    if attachment is not None:
+        filename, data = attachment
+        payload["attachments"] = [{
+            "filename": filename,
+            "content": base64.b64encode(data).decode("ascii"),
+        }]
+    req = urllib.request.Request(
+        RESEND_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"Resend send failed (HTTP {exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Resend send failed: {exc.reason}") from exc
+
+
+def _send_via_smtp(settings: dict, to_email: str, subject: str, body: str,
+                   html_body: str | None,
+                   attachment: tuple[str, bytes] | None) -> None:
+    """One message with smtplib. Raises on SMTP failure (caller logs)."""
+    host = (settings.get("smtp_host") or "").strip()
+    port = settings.get("smtp_port") or 587
+    if not host:
+        raise RuntimeError("SMTP is not configured (no host in the admin panel).")
     msg = EmailMessage()
-    msg["From"] = f"{BRAND_FROM_NAME} <{settings.smtp_from}>"
+    msg["From"] = f"{BRAND_FROM_NAME} <{settings.get('smtp_from') or ''}>"
     msg["To"] = to_email
     msg["Subject"] = subject
     msg.set_content(body)
@@ -43,19 +192,17 @@ def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None
         filename, data = attachment
         msg.add_attachment(data, maintype="application", subtype="pdf",
                            filename=filename)
-    host = settings.smtp_host
-    port = settings.smtp_port
     if port == 465:
         server: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=20)
     else:
         server = smtplib.SMTP(host, port, timeout=20)
     try:
         server.ehlo()
-        if port == 587:
+        if port == 587 and settings.get("smtp_use_tls", True):
             server.starttls()
             server.ehlo()
-        if settings.smtp_user:
-            server.login(settings.smtp_user, settings.smtp_password or "")
+        if settings.get("smtp_user"):
+            server.login(settings["smtp_user"], settings.get("smtp_password") or "")
         server.send_message(msg)
     finally:
         try:
@@ -64,22 +211,37 @@ def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None
             pass
 
 
+def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None = None,
+                   attachment: tuple[str, bytes] | None = None, *,
+                   email_settings: dict | None = None) -> None:
+    """Send one message via the ACTIVE provider only (email_provider).
+    Raises on failure or when the active provider is not configured
+    (caller logs). There is no fallback to the other provider."""
+    via = mail_via(email_settings)
+    if via == "resend":
+        _send_via_resend(email_settings or {}, to_email, subject, body,
+                         html_body, attachment)
+    elif via == "smtp":
+        _send_via_smtp(email_settings or {}, to_email, subject, body,
+                       html_body, attachment)
+    else:
+        raise RuntimeError(
+            "Email is not configured (add SMTP details or a Resend API key "
+            "in the admin panel).")
+
+
 async def send_mail(to_email: str, subject: str, body: str, html_body: str | None = None,
-                    attachment: tuple[str, bytes] | None = None) -> bool:
+                   attachment: tuple[str, bytes] | None = None, *,
+                   email_settings: dict | None = None) -> bool:
     """Best-effort async send. Returns False (never raises) when mail is
     not configured or delivery fails, so auth flows are not blocked by
     a mail outage; the caller logs the failure."""
-    settings = get_settings()
-    if not settings.smtp_host:
+    if mail_via(email_settings) is None:
         return False
     try:
         await asyncio.to_thread(send_mail_sync, to_email, subject, body,
-                                html_body, attachment)
+                                html_body, attachment,
+                                email_settings=email_settings)
         return True
     except Exception:
         return False
-
-
-def mail_configured() -> bool:
-    settings = get_settings()
-    return bool(settings.smtp_host and settings.smtp_from)

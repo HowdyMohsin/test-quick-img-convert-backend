@@ -70,7 +70,13 @@ from app.admin_auth import (
 )
 from app import mail
 from app.audit import audit as audit_log_write, diff_dicts
-from app.deps import DEFAULT_SITE_URL, get_settings
+from app.auth import (
+    OTP_LENGTH_MAX,
+    OTP_LENGTH_MIN,
+    otp_reset_length,
+    otp_verification_length,
+)
+from app.deps import DEFAULT_SITE_URL
 from app.pipeline import PLAN_LIMITS
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -1330,14 +1336,58 @@ LIMITS_SETTING_KEYS = (
 
 EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code")
 
-# SMTP has ONE source of truth: the environment variables (SMTP_HOST /
-# SMTP_PORT / SMTP_USER / SMTP_PASSWORD / SMTP_FROM, read in
-# app/deps.py). The admin panel used to keep a second, duplicate SMTP
-# store in the database — "Save SMTP" wrote there and real sending
-# ignored it, so the form changed nothing. The DB keys are gone: GET
-# below reports the env values read-only (password masked) and PATCH
-# only edits email templates. There is no other email provider in the
-# codebase (no Resend / SendGrid / Mailgun / Postmark / SES).
+# Email settings live ONLY in the admin panel (the site_settings
+# table). There are NO environment variables for email: the owner
+# deleted the Render SMTP variables, and mail never reads SMTP_* or
+# RESEND_* from the environment. SMTP and Resend are both configured
+# here; only the active provider (email_provider, default "smtp")
+# sends mail — there is no fallback between them.
+EMAIL_SETTING_KEYS = (
+    "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+    "smtp_from", "smtp_use_tls", "resend_api_key", "resend_from",
+)
+
+# Admin-configurable OTP code lengths (DB settings, NO env vars):
+# otp_verification_length (default 6) and otp_reset_length (default
+# 8), valid range 4-12. Unlike the SMTP/Resend credentials they always
+# show their EFFECTIVE value in GET (stored value, else the default) —
+# they are plain integers with known defaults, not secrets.
+OTP_LENGTH_KEYS = ("otp_verification_length", "otp_reset_length")
+
+# The active email provider (DB setting, NO env var): "smtp" or
+# "resend", default "smtp". Only ONE provider is active at a time
+# (owner order) — mail goes through that provider only, no fallback.
+# Like the OTP lengths it always shows its EFFECTIVE value in GET
+# (stored value, else the default).
+EMAIL_PROVIDER_KEY = "email_provider"
+
+# Which email keys the owner has saved through the NEW admin form
+# (this build). Values saved before that — legacy smtp_* rows — are
+# still used for sending, but are never shown in the form until the
+# owner re-saves them here. Stored as one JSON list under this
+# site_settings row, so the panel can tell "saved here" apart from
+# "legacy row". The list holds key names only, never secret values.
+PANEL_SAVED_KEY = "email_panel_saved"
+
+
+async def _panel_saved_keys(db: AsyncSession) -> set:
+    raw = await _get_setting(db, PANEL_SAVED_KEY)
+    if not raw:
+        return set()
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return set()
+    return {k for k in data if isinstance(k, str) and k in EMAIL_SETTING_KEYS}
+
+
+async def _mark_panel_saved(db: AsyncSession, keys) -> None:
+    new = {k for k in keys if k in EMAIL_SETTING_KEYS}
+    if not new:
+        return
+    saved = await _panel_saved_keys(db)
+    saved |= new
+    await _set_setting(db, PANEL_SAVED_KEY, json.dumps(sorted(saved)))
 
 
 class GeneralSettingsBody(BaseModel):
@@ -1369,9 +1419,17 @@ class LimitsSettingsBody(BaseModel):
 
 
 class EmailSettingsBody(BaseModel):
-    # SMTP fields are intentionally NOT here any more: SMTP lives in
-    # the environment only (see the note above). Extra smtp_* fields in
-    # a request are ignored.
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_user: Optional[str] = None
+    smtp_password: Optional[str] = None
+    smtp_from: Optional[str] = None
+    smtp_use_tls: Optional[bool] = None
+    resend_api_key: Optional[str] = None
+    resend_from: Optional[str] = None
+    email_provider: Optional[str] = None
+    otp_verification_length: Optional[int] = None
+    otp_reset_length: Optional[int] = None
     templates: Optional[list] = None  # [{key, subject, body}]
 
 
@@ -1639,22 +1697,45 @@ async def get_email_settings(
     db: AsyncSession = Depends(get_db),
     admin=Depends(require_admin("settings", "read")),
 ):
-    # SMTP is read-only here: the values come from the environment
-    # (the only source of truth); the password is masked. Change SMTP
-    # in the hosting environment, not in this panel.
-    settings = get_settings()
-    smtp = {
-        "smtp_host": settings.smtp_host or None,
-        "smtp_port": settings.smtp_port,
-        "smtp_user": settings.smtp_user or None,
-        "smtp_password": "********" if settings.smtp_password else None,
-        "smtp_from": settings.smtp_from or None,
-    }
+    # The form starts EMPTY for values the owner has NOT saved through
+    # this panel: legacy smtp_* rows and env values are never surfaced.
+    # Values he HAS saved here return as the REAL stored values —
+    # including the SMTP password and the Resend key (owner order: the
+    # admin panel is admin-only over HTTPS and he wants to see his own
+    # password there, with the eye icon revealing it). The *_set
+    # booleans say the same thing in boolean form — the admin frontend
+    # renders a "Saved" badge from either signal, and both must agree
+    # so the badge survives a reload. The OTP lengths and the active
+    # provider are plain values with known defaults, so they always
+    # show their EFFECTIVE value (stored, else the default 6 / 8 /
+    # "smtp").
+    values = {key: await _get_setting(db, key) for key in EMAIL_SETTING_KEYS}
+    saved = await _panel_saved_keys(db)
+
+    def _shown(key):
+        if key not in saved:
+            return ""
+        return values[key] if values[key] is not None else ""
+
+    smtp = {key: _shown(key) for key in (
+        "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+        "smtp_from", "smtp_use_tls")}
+    resend = {"resend_api_key": _shown("resend_api_key"),
+              "resend_from": _shown("resend_from")}
+    provider = await _get_setting(db, EMAIL_PROVIDER_KEY)
+    if not isinstance(provider, str) or provider.strip().lower() not in mail.EMAIL_PROVIDERS:
+        provider = mail.DEFAULT_EMAIL_PROVIDER
+    else:
+        provider = provider.strip().lower()
     templates = (await db.execute(select(EmailTemplate))).scalars().all()
     return {
         "smtp": smtp,
-        "smtp_read_only": True,
-        "smtp_source": "environment",
+        "resend": resend,
+        "smtp_password_set": "smtp_password" in saved and bool(values["smtp_password"]),
+        "resend_api_key_set": "resend_api_key" in saved and bool(values["resend_api_key"]),
+        "email_provider": provider,
+        "otp_verification_length": await otp_verification_length(db),
+        "otp_reset_length": await otp_reset_length(db),
         "placeholders": ["{" + p + "}" for p in EMAIL_PLACEHOLDERS],
         "templates": [
             {"key": t.key, "subject": t.subject, "body": t.body} for t in templates
@@ -1670,10 +1751,43 @@ async def patch_email_settings(
     admin=Depends(require_admin("settings", "write")),
     _csrf: bool = Depends(require_csrf),
 ):
-    # Templates only. SMTP is environment-only (see get_email_settings):
-    # any smtp_* fields in the request are ignored, never stored.
+    # Email settings (SMTP + Resend) and templates. Only NON-EMPTY
+    # values overwrite what is stored: an empty string, a missing field
+    # or the masked "********" all mean "keep the stored value". A
+    # partial save therefore never wipes the other transport (an
+    # SMTP-only save keeps the Resend key, a Resend-only save keeps the
+    # SMTP fields). Every key actually saved is marked panel-saved, so
+    # GET shows it afterwards (the real stored value). OTP lengths are
+    # validated to 4-12 digits and the provider to "smtp" | "resend";
+    # anything else is a clear 400. Secrets are never written to any
+    # log — the audit below masks them.
+    before = {k: await _get_setting(db, k)
+              for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (EMAIL_PROVIDER_KEY,)}
     data = body.model_dump(exclude_unset=True)
     templates_data = data.pop("templates", None)
+    saved_keys: list[str] = []
+    for key, value in data.items():
+        if value in (None, "", "********"):
+            continue
+        if key in OTP_LENGTH_KEYS and not (
+                isinstance(value, int) and OTP_LENGTH_MIN <= value <= OTP_LENGTH_MAX):
+            raise admin_error(
+                400, "invalid_otp_length",
+                f"OTP code length must be between {OTP_LENGTH_MIN} and "
+                f"{OTP_LENGTH_MAX} digits.",
+                f"Enter a number from {OTP_LENGTH_MIN} to {OTP_LENGTH_MAX}.")
+        if key == EMAIL_PROVIDER_KEY:
+            provider = value.strip().lower() if isinstance(value, str) else ""
+            if provider not in mail.EMAIL_PROVIDERS:
+                raise admin_error(
+                    400, "invalid_email_provider",
+                    "Email provider must be 'smtp' or 'resend'.",
+                    "Choose SMTP or Resend.")
+            value = provider
+        await _set_setting(db, key, value)
+        saved_keys.append(key)
+    if saved_keys:
+        await _mark_panel_saved(db, saved_keys)
     updated_keys: list[str] = []
     if templates_data is not None:
         for item in templates_data:
@@ -1695,10 +1809,14 @@ async def patch_email_settings(
                     row.body = item["body"]
                 db.add(row)
             updated_keys.append(key)
+    after = {k: await _get_setting(db, k)
+             for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (EMAIL_PROVIDER_KEY,)}
     await audit_log_write(
         db, admin.email, "settings.email", "email",
-        {"templates": []},
-        {"templates": updated_keys},
+        {k: ("********" if k in ("smtp_password", "resend_api_key") and v else v)
+         for k, v in before.items()},
+        {k: ("********" if k in ("smtp_password", "resend_api_key") and v else v)
+         for k, v in after.items()},
         _client_ip(request),
     )
     await db.commit()
@@ -1717,10 +1835,11 @@ async def test_email_settings(
     _csrf: bool = Depends(require_csrf),
     body: Optional[TestEmailBody] = None,
 ):
-    """SMTP check: sends a real message through the same SMTP settings
-    (environment) real mail uses. Defaults to the signed-in admin's own
-    address; pass {"to_email": "..."} to send the check to another
-    address instead (admin-only)."""
+    """Email check: sends a real message through the same admin-panel
+    settings real mail uses (the ACTIVE provider only). Defaults to the
+    signed-in admin's own address; pass {"to_email": "..."} to send the
+    check to another address instead (admin-only). The response reports
+    which transport was used."""
     to_addr = ((body.to_email if body else None) or "").strip() or admin.email
     if "@" not in to_addr or "." not in to_addr.rsplit("@", 1)[-1]:
         raise admin_error(
@@ -1728,11 +1847,13 @@ async def test_email_settings(
             "Enter a valid email address.",
             "Check the address and try again.",
         )
-    if not mail.mail_configured():
+    email_settings = await mail.load_email_settings(db)
+    via = mail.mail_via(email_settings)
+    if via is None:
         raise admin_error(
-            422, "smtp_not_configured",
-            "SMTP is not configured yet.",
-            "Set the SMTP host, port and credentials in the environment first.",
+            422, "email_not_configured",
+            "Email is not configured yet.",
+            "Add SMTP details or a Resend API key in the admin panel first.",
         )
     try:
         import asyncio
@@ -1740,17 +1861,19 @@ async def test_email_settings(
         await asyncio.to_thread(
             mail.send_mail_sync,
             to_addr,
-            "Quick IMG Convert — SMTP check",
+            "Quick IMG Convert — email check",
             "This is a check message from the Quick IMG Convert admin panel.\n\n"
-            "If you received this email, SMTP is configured correctly.",
+            "If you received this email, email is configured correctly.",
+            email_settings=email_settings,
         )
-    except Exception as exc:  # pragma: no cover - needs a live SMTP server
+    except Exception as exc:  # pragma: no cover - needs a live mail server
         raise admin_error(
-            502, "smtp_failed",
+            502, "email_failed",
             f"Could not send the check email: {exc}",
-            "Check the SMTP host, port, credentials and firewall rules.",
+            "Check the SMTP host, port, credentials and firewall rules, "
+            "or the Resend API key.",
         )
-    return {"sent": True, "to": to_addr}
+    return {"sent": True, "to": to_addr, "via": via}
 
 
 @router.get("/settings/limits")

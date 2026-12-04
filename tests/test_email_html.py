@@ -104,29 +104,73 @@ def test_issue_reset_otp_emails_code_and_never_returns_it_in_response(env_client
     assert "code" not in resp.json()
 
 
-def test_admin_email_settings_smtp_is_read_only(client):
+def test_admin_email_settings_editable_in_panel(client, monkeypatch):
     from conftest import csrf_headers, login_super
+    from test_admin_api import _read_setting
 
     login_super(client)
     headers = csrf_headers(client)
     resp = client.get("/admin/settings/email")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    # SMTP comes from the environment only, read-only, password masked.
-    assert body["smtp_read_only"] is True
-    assert body["smtp_source"] == "environment"
-    assert body["smtp"]["smtp_host"] is None  # no SMTP_HOST in this env
-    assert body["smtp"]["smtp_password"] is None
-    # PATCHing smtp_* fields stores nothing: the values still read
-    # from the environment afterwards.
+    # The form starts EMPTY by design: nothing configured yet in this
+    # harness, and stored values are never surfaced (no env vars).
+    assert body["smtp"] == {k: "" for k in (
+        "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+        "smtp_from", "smtp_use_tls")}
+    assert body["resend"] == {"resend_api_key": "", "resend_from": ""}
+    assert body["smtp_password_set"] is False
+    assert body["resend_api_key_set"] is False
+    assert body["otp_verification_length"] == 6
+    assert body["otp_reset_length"] == 8
+    # Saving SMTP + Resend settings in the panel stores them, and GET
+    # then shows the REAL stored values (owner order: the admin sees
+    # his own password, not stars) — so a saved Resend key survives a
+    # GET after the save (and the "Saved" badge survives a reload).
     resp = client.patch(
         "/admin/settings/email",
-        json={"smtp_host": "smtp.example.com", "smtp_user": "someone@example.com"},
+        json={"smtp_host": "smtp.example.com", "smtp_user": "someone@example.com",
+              "smtp_password": "app-pass", "smtp_from": "someone@example.com",
+              "resend_api_key": "re_test_123"},
         headers=headers,
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["smtp"]["smtp_host"] is None
-    assert resp.json()["smtp"]["smtp_user"] is None
+    body = resp.json()
+    assert body["smtp"]["smtp_host"] == "smtp.example.com"
+    assert body["smtp"]["smtp_password"] == "app-pass"
+    assert body["resend"]["resend_api_key"] == "re_test_123"
+    assert body["smtp_password_set"] is True
+    assert body["resend_api_key_set"] is True
+    assert _read_setting(client, "smtp_host") == "smtp.example.com"
+    assert _read_setting(client, "smtp_password") == "app-pass"
+    assert _read_setting(client, "resend_api_key") == "re_test_123"
+    # Sending the masked value (or an empty one) back keeps the stored
+    # secret — and the stored key is what the test send actually uses.
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"smtp_password": "********", "resend_api_key": "********",
+              "smtp_host": ""},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert _read_setting(client, "smtp_password") == "app-pass"
+    assert _read_setting(client, "resend_api_key") == "re_test_123"
+    assert _read_setting(client, "smtp_host") == "smtp.example.com"
+    assert resp.json()["smtp"]["smtp_password"] == "app-pass"
+    assert resp.json()["resend"]["resend_api_key"] == "re_test_123"
+    assert resp.json()["smtp_password_set"] is True
+    assert resp.json()["resend_api_key_set"] is True
+    # Switch the active provider to Resend: the stored key is what the
+    # test send actually uses.
+    resp = client.patch("/admin/settings/email",
+                        json={"email_provider": "resend"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["email_provider"] == "resend"
+    monkeypatch.setattr("app.mail.send_mail_sync", lambda *a, **k: None)
+    resp = client.post("/admin/settings/email/test",
+                       json={"to_email": "check@example.com"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"sent": True, "to": "check@example.com", "via": "resend"}
     # Templates can still be edited through the same endpoint.
     resp = client.patch(
         "/admin/settings/email",

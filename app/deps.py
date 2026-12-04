@@ -45,21 +45,20 @@ class Settings:
     retention_hours: int = field(default_factory=lambda: int(_env("RETENTION_HOURS", "24")))
     env: str = field(default_factory=lambda: _env("ENV", "development"))
     api_docs: bool = field(default_factory=lambda: _env("API_DOCS", "false").lower() == "true")
-    smtp_host: str = field(default_factory=lambda: _env("SMTP_HOST", ""))
-    smtp_port: int = field(default_factory=lambda: int(_env("SMTP_PORT", "587")))
-    smtp_user: str = field(default_factory=lambda: _env("SMTP_USER", ""))
-    smtp_password: str = field(default_factory=lambda: _env("SMTP_PASSWORD", ""))
-    smtp_from: str = field(default_factory=lambda: _env("SMTP_FROM", ""))
     google_client_id: str = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID", ""))
     pkr_per_usd: float = field(default_factory=lambda: float(_env("PKR_PER_USD", "280")))
     approval_window_hours: int = field(default_factory=lambda: int(_env("APPROVAL_WINDOW_HOURS", "24")))
     # Email verification is ON in the code itself (owner order
     # 2026-12-04 — real email OTP). There is no REQUIRE_EMAIL_VERIFICATION
     # variable: verification is always on. Registration sends a
-    # verification link + a 6-digit OTP code by email; login blocks an
+    # verification link + an OTP code by email; login blocks an
     # unverified account (403 email_not_verified) until the code is
-    # verified; forgot-password sends an 8-digit code by email. SMTP
-    # (env vars) is the only mail transport.
+    # verified; forgot-password sends a reset code by email. The code
+    # lengths are admin settings (otp_verification_length /
+    # otp_reset_length, defaults 6 / 8, range 4-12). Email
+    # settings live ONLY in the admin panel (site_settings table,
+    # app/mail.py): Resend (HTTPS API) first when its key is set,
+    # otherwise SMTP. There are no SMTP_*/RESEND_* env vars.
     require_email_verification: bool = True
 
     @property
@@ -163,16 +162,20 @@ def ensure_aware(dt: datetime | None) -> datetime | None:
 
 # ---------------------------------------------------------------- errors
 
-def api_error(status: int, code: str, message: str, hint: str = "") -> HTTPException:
+def api_error(status: int, code: str, message: str, hint: str = "",
+              extra: dict | None = None) -> HTTPException:
     """The single error shape: {"error": {code, message, hint}}.
 
     FastAPI's HTTPException detail carries the dict; main.py's handler
-    renders it verbatim.
+    renders it verbatim. ``extra`` adds top-level siblings alongside
+    "error" (e.g. {"code_length": 6} on the email_not_verified login
+    error, or "retry_after" on a resend cooldown) — the "error" object
+    itself never changes shape.
     """
-    return HTTPException(
-        status_code=status,
-        detail={"error": {"code": code, "message": message, "hint": hint or message}},
-    )
+    detail: dict = {"error": {"code": code, "message": message, "hint": hint or message}}
+    if extra:
+        detail.update(extra)
+    return HTTPException(status_code=status, detail=detail)
 
 
 # ---------------------------------------------------------------- sessions

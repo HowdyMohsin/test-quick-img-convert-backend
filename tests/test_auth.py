@@ -280,9 +280,9 @@ def test_forgot_password_unknown_email(env_client):
     assert r.json()["error"]["message"] == "No account found for this email."
 
 
-def test_forgot_password_returns_8_digit_code(env_client):
-    # Real email OTP (owner order 2026-12-04): a known email gets an
-    # 8-digit code EMAILED — the code is never returned in the response
+def test_forgot_password_returns_reset_code(env_client):
+    # Real email OTP (owner order 2026-12-04): a known email gets a
+    # reset code EMAILED — the code is never returned in the response
     # any more. No SMTP in this harness, so email_sent is False, but
     # the code row is still stored.
     c = env_client
@@ -442,7 +442,7 @@ def test_resend_verification_no_cooldown_while_off(env_client):
 def test_login_blocked_until_email_verified(env_client):
     # Option A (owner-confirmed): an unverified account cannot sign
     # in, even with the right password. Login returns 403
-    # email_not_verified and issues a fresh 6-digit OTP row.
+    # email_not_verified and issues a fresh OTP row.
     c = env_client
     assert register(c).status_code == 200
     from app.main import create_app

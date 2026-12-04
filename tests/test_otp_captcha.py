@@ -1,12 +1,12 @@
 """Email OTP + test captcha tests (v5 register hardening).
 
 Email verification is ON in the code (owner order 2026-12-04), so
-register issues a 6-digit OTP code (and a verification link) by email
-— the OTP-endpoint tests below still seed a code row directly in the
-database when they need a KNOWN code, because the API never reveals
-the issued code in cleartext. Captcha tests stub the Google call (no
-network in tests); the live test-key behaviour is verified against
-Render after deploy.
+register issues a configurable-length OTP code (and a verification
+link) by email — the OTP-endpoint tests below still seed a code row
+directly in the database when they need a KNOWN code, because the API
+never reveals the issued code in cleartext. Captcha tests stub the
+Google call (no network in tests); the live test-key behaviour is
+verified against Render after deploy.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -71,7 +71,7 @@ def test_register_returns_otp_sent_false_without_smtp(env_client):
 
 def test_register_skips_otp_when_verification_off(env_client):
     # Verification is ON in the code (owner order 2026-12-04):
-    # registration issues a 6-digit OTP code row and reports the flag.
+    # registration issues an OTP code row and reports the flag.
     resp = register(env_client)
     assert resp.status_code == 200, resp.text
     assert resp.json()["otp_sent"] is False  # no SMTP in this harness

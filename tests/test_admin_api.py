@@ -10,6 +10,22 @@ from conftest import (
 )
 
 
+def _read_setting(client, key):
+    """Read one stored site_settings row straight from the test DB."""
+    from test_auth import db_write
+
+    out = []
+
+    def _fn(s):
+        from app.models import SiteSetting
+
+        row = s.get(SiteSetting, key)
+        out.append(None if row is None else row.value)
+
+    db_write(client.db_path, _fn)
+    return out[0]
+
+
 def test_unauthenticated_admin_api_returns_standard_error(client):
     resp = client.get("/admin/dashboard")
     assert resp.status_code == 401
@@ -338,13 +354,14 @@ def test_settings_aggregate_endpoint(client):
     assert resp.status_code == 422
 
 
-def test_settings_email_placeholders_and_smtp_check_shape(client):
+def test_settings_email_placeholders_and_smtp_check_shape(client, monkeypatch):
     login_super(client)
     headers = csrf_headers(client)
     resp = client.get("/admin/settings/email")
     assert resp.status_code == 200
     assert "{name}" in resp.json()["placeholders"]
     assert "{reference}" in resp.json()["placeholders"]
+    assert resp.json()["email_provider"] == "smtp"  # default provider
     resp = client.patch(
         "/admin/settings/email",
         json={"templates": [
@@ -363,11 +380,164 @@ def test_settings_email_placeholders_and_smtp_check_shape(client):
     )
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "invalid_placeholder"
-    # SMTP is not configured in this environment: the check fails cleanly
+    # Email is not configured in this environment: the check fails cleanly
     # in the standard error shape instead of hanging or crashing.
     resp = client.post("/admin/settings/email/test", headers=headers)
     assert resp.status_code == 422
-    assert resp.json()["error"]["code"] == "smtp_not_configured"
+    assert resp.json()["error"]["code"] == "email_not_configured"
+    # Saving SMTP + Resend settings in the panel stores them, and GET
+    # then shows the REAL stored values (owner order: the admin sees
+    # his own password, not stars), with the *_set booleans true so the
+    # "Saved" badge survives a reload. The OTP lengths show their
+    # effective values (defaults 6 / 8 until changed).
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"smtp_host": "smtp.gmail.com", "smtp_port": 587,
+              "smtp_user": "owner@example.com", "smtp_password": "app-pass",
+              "smtp_from": "owner@example.com",
+              "resend_api_key": "re_test_123",
+              "resend_from": "noreply@example.com"},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["smtp"]["smtp_host"] == "smtp.gmail.com"
+    assert body["smtp"]["smtp_port"] == 587
+    assert body["smtp"]["smtp_user"] == "owner@example.com"
+    assert body["smtp"]["smtp_password"] == "app-pass"
+    assert body["smtp"]["smtp_from"] == "owner@example.com"
+    assert body["resend"]["resend_api_key"] == "re_test_123"
+    assert body["resend"]["resend_from"] == "noreply@example.com"
+    assert body["smtp_password_set"] is True
+    assert body["resend_api_key_set"] is True
+    assert body["otp_verification_length"] == 6
+    assert body["otp_reset_length"] == 8
+    assert _read_setting(client, "smtp_host") == "smtp.gmail.com"
+    assert _read_setting(client, "resend_api_key") == "re_test_123"
+    # A partial save never wipes the other transport: a Resend-only
+    # save keeps every SMTP field, and an SMTP-only save keeps the key.
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"resend_api_key": "re_test_456", "smtp_host": ""},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["smtp"]["smtp_host"] == "smtp.gmail.com"
+    assert body["resend"]["resend_api_key"] == "re_test_456"
+    assert body["resend_api_key_set"] is True
+    assert _read_setting(client, "resend_api_key") == "re_test_456"
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"smtp_host": "smtp.example.com", "resend_api_key": ""},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["smtp"]["smtp_host"] == "smtp.example.com"
+    assert resp.json()["resend"]["resend_api_key"] == "re_test_456"
+    assert _read_setting(client, "resend_api_key") == "re_test_456"
+    # Empty values and the masked value never overwrite what is stored.
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"smtp_host": "", "smtp_password": "********",
+              "resend_api_key": "********"},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert _read_setting(client, "smtp_host") == "smtp.example.com"
+    assert _read_setting(client, "smtp_password") == "app-pass"
+    assert _read_setting(client, "resend_api_key") == "re_test_456"
+    assert resp.json()["smtp"]["smtp_password"] == "app-pass"
+    assert resp.json()["resend"]["resend_api_key"] == "re_test_456"
+    assert resp.json()["smtp_password_set"] is True
+    assert resp.json()["resend_api_key_set"] is True
+    # OTP lengths: out of range is a clear 400; the edges 4 and 12 save.
+    resp = client.patch("/admin/settings/email",
+                        json={"otp_verification_length": 3}, headers=headers)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_otp_length"
+    resp = client.patch("/admin/settings/email",
+                        json={"otp_reset_length": 13}, headers=headers)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_otp_length"
+    resp = client.patch("/admin/settings/email",
+                        json={"otp_verification_length": 4,
+                              "otp_reset_length": 12}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["otp_verification_length"] == 4
+    assert resp.json()["otp_reset_length"] == 12
+    assert _read_setting(client, "otp_verification_length") == 4
+    assert _read_setting(client, "otp_reset_length") == 12
+    # Active provider: default smtp; only "smtp" | "resend" accepted
+    # (anything else is a clear 400); the value is stored lowercase.
+    assert resp.json()["email_provider"] == "smtp"
+    resp = client.patch("/admin/settings/email",
+                        json={"email_provider": "ses"}, headers=headers)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_email_provider"
+    resp = client.patch("/admin/settings/email",
+                        json={"email_provider": "RESEND"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["email_provider"] == "resend"
+    assert _read_setting(client, "email_provider") == "resend"
+    # The check tests the ACTIVE provider and reports it: with the
+    # provider set to resend it goes via Resend; switching to smtp
+    # makes the same stored Resend key ignored and the check go via SMTP.
+    monkeypatch.setattr("app.mail.send_mail_sync", lambda *a, **k: None)
+    resp = client.post("/admin/settings/email/test",
+                       json={"to_email": "check@example.com"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"sent": True, "to": "check@example.com", "via": "resend"}
+    resp = client.patch("/admin/settings/email",
+                        json={"email_provider": "smtp"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    resp = client.post("/admin/settings/email/test",
+                       json={"to_email": "check@example.com"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"sent": True, "to": "check@example.com", "via": "smtp"}
+
+
+def test_email_legacy_rows_hidden_but_used_for_sending(client, monkeypatch):
+    """Legacy smtp_* rows (saved before this build) are never shown in
+    the form — GET stays empty and the *_set flags stay false — but the
+    mail transport still uses them until the owner re-saves them."""
+    from test_auth import db_write
+
+    def _seed(s):
+        from app.models import SiteSetting
+
+        for key, value in (
+            ("smtp_host", "legacy.example.com"),
+            ("smtp_port", 587),
+            ("smtp_user", "legacy@example.com"),
+            ("smtp_password", "legacy-pass"),
+            ("smtp_from", "legacy@example.com"),
+        ):
+            s.add(SiteSetting(key=key, value=value))
+
+    db_write(client.db_path, _seed)
+    login_super(client)
+    headers = csrf_headers(client)
+    body = client.get("/admin/settings/email").json()
+    assert body["smtp"] == {k: "" for k in (
+        "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+        "smtp_from", "smtp_use_tls")}
+    assert body["resend"] == {"resend_api_key": "", "resend_from": ""}
+    assert body["smtp_password_set"] is False
+    assert body["resend_api_key_set"] is False
+    assert body["otp_verification_length"] == 6
+    assert body["otp_reset_length"] == 8
+    calls = []
+
+    def _fake_send(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr("app.mail.send_mail_sync", _fake_send)
+    resp = client.post("/admin/settings/email/test",
+                       json={"to_email": "check@example.com"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"sent": True, "to": "check@example.com", "via": "smtp"}
+    assert calls[0][1]["email_settings"]["smtp_host"] == "legacy.example.com"
 
 
 def test_settings_legal_markdown(client):

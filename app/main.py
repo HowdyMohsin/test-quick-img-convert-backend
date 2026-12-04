@@ -506,8 +506,11 @@ def _register_account_routes(app: FastAPI) -> None:
         if body.website.strip():
             # Honeypot filled: pretend success, send nothing.
             return {"message": "Thanks for your message. We will reply soon."}
-        settings = get_settings()
-        support = settings.smtp_from or "support@quickimgconvert.com"
+        # Recipient: the support_email site setting, else the SMTP sender
+        # from the admin panel, else the default support address. The
+        # message itself is sent with the admin-panel email settings.
+        email_settings = await mail.load_email_settings(db)
+        support = (email_settings.get("smtp_from") or "").strip() or "support@quickimgconvert.com"
         site_rows = await db.execute(
             select(SiteSetting).where(SiteSetting.key == "support_email"))
         row = site_rows.scalar_one_or_none()
@@ -515,7 +518,7 @@ def _register_account_routes(app: FastAPI) -> None:
             support = row.value
         subject = f"Contact: {body.topic} — {body.name}"
         text = (f"From: {body.name} <{body.email}>\nTopic: {body.topic}\n\n{body.message}")
-        await mail.send_mail(support, subject, text)
+        await mail.send_mail(support, subject, text, email_settings=email_settings)
         return {"message": "Thanks for your message. We will reply soon."}
 
 

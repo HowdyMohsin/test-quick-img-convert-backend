@@ -291,7 +291,7 @@ async def manual_submit(
         await send_mail(user.email, "Payment submitted — pending approval",
                         f"Your {cls.label} payment for the {plan_obj.name} plan "
                         f"(reference {reference}) was submitted and is pending "
-                        "approval. We will email you once it is reviewed.")
+                        "approval. We will email you once it is reviewed.", db=db)
     await db.commit()
     return {
         "id": req.id, "status": req.status, "provider": req.provider_key,

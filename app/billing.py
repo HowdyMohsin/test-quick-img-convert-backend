@@ -725,7 +725,8 @@ async def provider_row(db, models, key: str):
 
 # ------------------------------------------------------------------- mail
 async def send_mail(to: str, subject: str, body: str, html: Optional[str] = None,
-                    attachment: Optional[tuple[str, bytes]] = None) -> bool:
+                    attachment: Optional[tuple[str, bytes]] = None,
+                    db=None) -> bool:
     """Send transactional mail via app.mail when present. Never raises.
 
     Returns True when a mail helper accepted the message. The core agent
@@ -734,6 +735,10 @@ async def send_mail(to: str, subject: str, body: str, html: Optional[str] = None
     calling the async helper without awaiting returned an un-awaited
     coroutine and silently dropped every payment email, so never call
     it fire-and-forget.
+
+    Email settings come from the admin panel (database): pass the DB
+    session and the settings are loaded here and forwarded to app.mail.
+    With no session there is nothing to load, so the send is skipped.
     """
     try:
         from app import mail as mail_mod  # type: ignore
@@ -741,12 +746,34 @@ async def send_mail(to: str, subject: str, body: str, html: Optional[str] = None
         log.info("mail not configured; skipping email to %s (%s)",
                  _mask_email(to), subject)
         return False
+    settings = None
+    if db is not None:
+        try:
+            settings = await mail_mod.load_email_settings(db)
+        except Exception:
+            log.exception("mail settings load failed")
+            return False
     for name in ("send_email", "send_mail", "send"):
         fn = getattr(mail_mod, name, None)
         if fn is None:
             continue
         try:
-            result = fn(to, subject, body, html, attachment)
+            # Pass the loaded settings only when the helper accepts
+            # them (the real app.mail.send_mail does); a helper with a
+            # different signature gets the plain positional call, so a
+            # TypeError here never triggers a double send.
+            try:
+                params = inspect.signature(fn).parameters
+                accepts_settings = ("email_settings" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()))
+            except (TypeError, ValueError):
+                accepts_settings = False
+            if accepts_settings:
+                result = fn(to, subject, body, html, attachment,
+                            email_settings=settings)
+            else:
+                result = fn(to, subject, body, html, attachment)
             if inspect.isawaitable(result):
                 return bool(await result)
             return True
@@ -897,7 +924,7 @@ async def mark_past_due(db, models, sub, notify: bool = True):
                 await send_mail(user.email, "Payment failed — 7 days to fix it",
                                 "Your Quick IMG Convert subscription payment did not "
                                 "go through. Please update your payment details "
-                                "within 7 days to keep your plan.")
+                                "within 7 days to keep your plan.", db=db)
     return sub
 
 
@@ -932,7 +959,7 @@ async def expire_subscription(db, models, sub, reason: str = "expired"):
         if user.email:
             await send_mail(user.email, "Your subscription has ended",
                             "Your Quick IMG Convert subscription has ended. Your "
-                            "account is now on the free plan.")
+                            "account is now on the free plan.", db=db)
     await db.flush()
     return sub
 
@@ -1102,7 +1129,7 @@ async def run_grace_sweep(db, models, now: Optional[datetime] = None) -> dict:
                                         "Your Quick IMG Convert subscription payment "
                                         "is still past due. Please update your "
                                         "payment details before your grace period "
-                                        "ends.")
+                                        "ends.", db=db)
                     reminded += 1
         if sub.status == "canceled" and sub.current_period_end is not None:
             end = sub.current_period_end

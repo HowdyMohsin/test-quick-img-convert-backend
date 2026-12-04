@@ -198,7 +198,7 @@ async def approve_request(request_id: str, body: ApproveBody,
                         f"Payment approved — receipt {receipt_no}",
                         f"Your {plan.name} plan payment was approved. "
                         f"Receipt {receipt_no} is attached.",
-                        attachment=(f"receipt-{receipt_no}.pdf", pdf_bytes))
+                        attachment=(f"receipt-{receipt_no}.pdf", pdf_bytes), db=db)
     await record_audit(db, models, _admin_email(admin), "payment.approve",
                        f"payment_request:{req.id}", before,
                        {"status": "approved", "receipt_no": receipt_no},
@@ -244,7 +244,7 @@ async def reject_request(request_id: str, body: RejectBody,
     if user is not None and getattr(user, "email", None):
         await send_mail(user.email, "Your payment was not approved",
                         f"Your payment (reference {req.reference}) was rejected: "
-                        f"{body.reason}")
+                        f"{body.reason}", db=db)
     await record_audit(db, models, _admin_email(admin), "payment.reject",
                        f"payment_request:{req.id}", before,
                        {"status": "rejected", "reason": body.reason},

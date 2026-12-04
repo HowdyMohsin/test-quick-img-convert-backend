@@ -636,17 +636,10 @@ def test_billing_send_mail_awaits_async_helper(monkeypatch):
         billing_send_mail("buyer@example.com", "Subject", "Body")) is False
 
 
-def test_billing_send_mail_false_without_smtp(monkeypatch):
-    """With no SMTP configured the real mail helper returns False and
-    billing.send_mail reports False instead of raising."""
-    from types import SimpleNamespace
-
-    import app.mail as mail_mod
+def test_billing_send_mail_false_without_smtp():
+    """With no email settings configured the real mail helper returns
+    False and billing.send_mail reports False instead of raising."""
     from app.billing import send_mail as billing_send_mail
 
-    monkeypatch.setattr(
-        mail_mod, "get_settings",
-        lambda: SimpleNamespace(smtp_host="", smtp_port=587, smtp_user="",
-                                smtp_password="", smtp_from=""))
     assert asyncio.run(
         billing_send_mail("buyer@example.com", "Subject", "Body")) is False
