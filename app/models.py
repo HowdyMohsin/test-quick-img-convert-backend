@@ -154,7 +154,8 @@ class EmailOtp(Base):
 
     Only the SHA-256 hash of the code is stored. One active code per
     user AND purpose: issuing a new code invalidates any earlier
-    unused one of the same purpose. A code expires after 10 minutes
+    unused one of the same purpose. A code expires after the
+    admin-configured otp_expiry_minutes (default 10, range 1-60)
     and is void after 5 failed attempts.
     """
     __tablename__ = "email_otps"

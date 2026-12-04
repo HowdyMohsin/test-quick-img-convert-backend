@@ -6,7 +6,12 @@ password reset code). The plain-text body still comes from the
 HTML is built in code so the design stays identical for both emails.
 
 Email-safe: table layout + inline styles only, no external CSS, no
-web fonts. The top band is the login page's blue gradient
+web fonts — except one small <style> block in <head> that carries the
+single :hover rule for the "(click to copy)" hint (inline styles
+cannot do :hover; the hint is a visual affordance only — email
+clients strip JavaScript, so there is deliberately NO onclick /
+clipboard handler anywhere in this HTML). The top band is the login
+page's blue gradient
 (#0a4aa6 -> #1b78e6 -> #2b9bff) with the logo mark + "Quick IMG
 Convert"; the code sits in a big centered box (large letter-spaced
 digits, light blue background #eef2ff, dark blue text). The logo is
@@ -23,15 +28,24 @@ _GRADIENT = "linear-gradient(135deg, #0a4aa6 0%, #1b78e6 55%, #2b9bff 100%)"
 
 
 def render_otp_email_html(*, title: str, heading: str, intro: str,
-                          code: str, site_url: str) -> str:
-    """Full HTML for one OTP email. ``code`` is the digits the user types."""
+                          code: str, site_url: str,
+                          expiry_minutes: int = 10) -> str:
+    """Full HTML for one OTP email. ``code`` is the digits the user types.
+
+    ``expiry_minutes`` is the admin-configured OTP expiry (default 10).
+    The "(click to copy)" line under the code box is a visual affordance
+    only: it has NO onclick / JavaScript / clipboard handler, because
+    email clients strip JavaScript — the code itself stays plain
+    selectable text the user can copy by hand.
+    """
     site = site_url.rstrip("/")
     # letter-spacing adds space after the last digit too, which would
     # push the centered code left; the extra left padding compensates.
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} &mdash; {BRAND_NAME}</title></head>
+<title>{title} &mdash; {BRAND_NAME}</title>
+<style>.otp-copy{{color:#1e40af;text-decoration:none;}}.otp-copy:hover{{text-decoration:underline;}}</style></head>
 <body style="margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;">
 <tr><td align="center" style="padding:28px 16px;">
@@ -47,7 +61,8 @@ def render_otp_email_html(*, title: str, heading: str, intro: str,
 </td></tr>
 <tr><td align="center" style="padding:20px 32px 8px;">
 <div style="background-color:#eef2ff;border-radius:10px;padding:20px 16px 20px 28px;font-family:'Courier New',Courier,monospace;font-size:34px;font-weight:700;letter-spacing:12px;color:#1e40af;">{code}</div>
-<p style="color:#64748b;font-size:13px;line-height:19px;margin:16px 0 0;">This code expires in 10 minutes.</p>
+<p class="otp-copy" style="color:#1e40af;font-size:13px;line-height:19px;margin:12px 0 0;">(click to copy)</p>
+<p style="color:#64748b;font-size:13px;line-height:19px;margin:16px 0 0;">This code expires in {expiry_minutes} minutes.</p>
 </td></tr>
 <tr><td align="center" style="padding:8px 32px 8px;">
 <p style="color:#64748b;font-size:13px;line-height:19px;margin:0;">If you didn&rsquo;t ask for this, ignore this email.</p>

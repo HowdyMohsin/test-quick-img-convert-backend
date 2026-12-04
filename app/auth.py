@@ -263,18 +263,21 @@ async def _send_verification(db: AsyncSession, user: User) -> None:
 # alongside the verification link) and reset codes. The lengths are
 # admin settings (site_settings rows otp_verification_length /
 # otp_reset_length, defaults 6 / 8, valid range 4-12) — never env vars,
-# never hard-coded. Only the SHA-256 hash is stored; one active code
-# per user; 10-minute expiry; 5 failed attempts voids the code. Sending
+# never hard-coded. The expiry is an admin setting too
+# (otp_expiry_minutes, default 10, valid range 1-60), shared by both
+# code types. Only the SHA-256 hash is stored; one active code
+# per user; 5 failed attempts voids the code. Sending
 # is best-effort (mail.send_mail returns False without SMTP) and never
 # breaks registration — the caller reports otp_sent so the UI knows.
-OTP_TTL_MINUTES = 10
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_COOLDOWN_SECONDS = 60
-RESET_OTP_TTL_MINUTES = 10
 OTP_LENGTH_MIN = 4
 OTP_LENGTH_MAX = 12
 OTP_VERIFICATION_LENGTH_DEFAULT = 6
 OTP_RESET_LENGTH_DEFAULT = 8
+OTP_EXPIRY_MIN = 1
+OTP_EXPIRY_MAX = 60
+OTP_EXPIRY_MINUTES_DEFAULT = 10
 
 
 def _otp_code(length: int) -> str:
@@ -306,6 +309,20 @@ async def otp_reset_length(db: AsyncSession) -> int:
         db, "otp_reset_length", OTP_RESET_LENGTH_DEFAULT)
 
 
+async def otp_expiry_minutes(db: AsyncSession) -> int:
+    """Effective OTP expiry in minutes: the stored admin setting, or
+    the default 10 when unset, unreadable or out of range (the admin
+    PATCH rejects out-of-range values, so this is only a safety net)."""
+    row = await db.get(SiteSetting, "otp_expiry_minutes")
+    if row is None or row.value is None:
+        return OTP_EXPIRY_MINUTES_DEFAULT
+    try:
+        n = int(row.value)
+    except (TypeError, ValueError):
+        return OTP_EXPIRY_MINUTES_DEFAULT
+    return n if OTP_EXPIRY_MIN <= n <= OTP_EXPIRY_MAX else OTP_EXPIRY_MINUTES_DEFAULT
+
+
 async def _active_otp(db: AsyncSession, user: User, purpose: str = "verify") -> EmailOtp | None:
     result = await db.execute(
         select(EmailOtp).where(
@@ -335,24 +352,27 @@ async def _issue_otp(db: AsyncSession, user: User,
     if length is None:
         length = await otp_verification_length(db)
     code = _otp_code(length)
+    expiry = await otp_expiry_minutes(db)
     db.add(EmailOtp(
         user_id=user.id,
         purpose="verify",
         code_hash=passwords.hash_token(code),
-        expires_at=_now() + timedelta(minutes=OTP_TTL_MINUTES),
+        expires_at=_now() + timedelta(minutes=expiry),
     ))
     await db.commit()
     sent = await send_template_email(
         db, "verify_otp", user.email,
         "Your verification code — Quick IMG Convert",
         "Hi {name},\n\nYour verification code is: {code}\n\n"
-        "It expires in 10 minutes. If you did not ask for this, ignore this email.",
+        f"It expires in {expiry} minutes. If you did not ask for this, ignore this email.",
         html_body=email_html.render_otp_email_html(
             title="Verify your email", heading="Verify your email",
             intro="Use the code below to verify your email address.",
             code=code, site_url=get_settings().site_url,
+            expiry_minutes=expiry,
         ),
         name=user.display_name or "there", code=code,
+        expiry_minutes=expiry,
     )
     return code, sent
 
@@ -379,24 +399,27 @@ async def _issue_reset_otp(db: AsyncSession, user: User,
     if length is None:
         length = await otp_reset_length(db)
     code = _otp_code(length)
+    expiry = await otp_expiry_minutes(db)
     db.add(EmailOtp(
         user_id=user.id,
         purpose="reset",
         code_hash=passwords.hash_token(code),
-        expires_at=_now() + timedelta(minutes=RESET_OTP_TTL_MINUTES),
+        expires_at=_now() + timedelta(minutes=expiry),
     ))
     await db.commit()
     sent = await send_template_email(
         db, "reset_otp", user.email,
         "Your password reset code — Quick IMG Convert",
         "Hi {name},\n\nYour password reset code is: {code}\n\n"
-        "It expires in 10 minutes. If you did not ask for this, ignore this email.",
+        f"It expires in {expiry} minutes. If you did not ask for this, ignore this email.",
         html_body=email_html.render_otp_email_html(
             title="Reset your password", heading="Reset your password",
             intro="Use the code below to reset your password.",
             code=code, site_url=get_settings().site_url,
+            expiry_minutes=expiry,
         ),
         name=user.display_name or "there", code=code,
+        expiry_minutes=expiry,
     )
     return code, sent
 
@@ -767,12 +790,13 @@ async def forgot_password(
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
     length = await otp_reset_length(db)
+    expiry = await otp_expiry_minutes(db)
     _code, sent = await _issue_reset_otp(db, user, length)
     return {
         "ok": True,
         "email_sent": sent,
         "code_length": length,
-        "message": f"We sent a {length}-digit code to your email. It expires in 10 minutes.",
+        "message": f"We sent a {length}-digit code to your email. It expires in {expiry} minutes.",
     }
 
 

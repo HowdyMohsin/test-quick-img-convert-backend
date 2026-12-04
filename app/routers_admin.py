@@ -71,8 +71,11 @@ from app.admin_auth import (
 from app import mail
 from app.audit import audit as audit_log_write, diff_dicts
 from app.auth import (
+    OTP_EXPIRY_MAX,
+    OTP_EXPIRY_MIN,
     OTP_LENGTH_MAX,
     OTP_LENGTH_MIN,
+    otp_expiry_minutes,
     otp_reset_length,
     otp_verification_length,
     send_template_email,
@@ -1528,7 +1531,7 @@ LIMITS_SETTING_KEYS = (
     "max_upload_mb", "max_batch_files",
 )
 
-EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code", "new_email", "receipt_no", "old_email")
+EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code", "new_email", "receipt_no", "old_email", "expiry_minutes")
 
 # Email settings live ONLY in the admin panel (the site_settings
 # table). There are NO environment variables for email: the owner
@@ -1547,6 +1550,12 @@ EMAIL_SETTING_KEYS = (
 # show their EFFECTIVE value in GET (stored value, else the default) —
 # they are plain integers with known defaults, not secrets.
 OTP_LENGTH_KEYS = ("otp_verification_length", "otp_reset_length")
+
+# Admin-configurable OTP expiry (DB setting, NO env var):
+# otp_expiry_minutes (default 10), valid range 1-60. Like the OTP
+# lengths it always shows its EFFECTIVE value in GET (stored value,
+# else the default) — a plain integer with a known default.
+OTP_EXPIRY_KEY = "otp_expiry_minutes"
 
 # The active email provider (DB setting, NO env var): "smtp" or
 # "resend", default "smtp". Only ONE provider is active at a time
@@ -1624,6 +1633,7 @@ class EmailSettingsBody(BaseModel):
     email_provider: Optional[str] = None
     otp_verification_length: Optional[int] = None
     otp_reset_length: Optional[int] = None
+    otp_expiry_minutes: Optional[int] = None
     templates: Optional[list] = None  # [{key, subject, body}]
 
 
@@ -1964,6 +1974,7 @@ async def get_email_settings(
         "email_provider": provider,
         "otp_verification_length": await otp_verification_length(db),
         "otp_reset_length": await otp_reset_length(db),
+        "otp_expiry_minutes": await otp_expiry_minutes(db),
         "placeholders": ["{" + p + "}" for p in EMAIL_PLACEHOLDERS],
         "templates": [
             {"key": t.key, "subject": t.subject, "body": t.body} for t in templates
@@ -1986,11 +1997,11 @@ async def patch_email_settings(
     # SMTP-only save keeps the Resend key, a Resend-only save keeps the
     # SMTP fields). Every key actually saved is marked panel-saved, so
     # GET shows it afterwards (the real stored value). OTP lengths are
-    # validated to 4-12 digits and the provider to "smtp" | "resend";
-    # anything else is a clear 400. Secrets are never written to any
+    # validated to 4-12 digits, the OTP expiry to 1-60 minutes, and the
+    # provider to "smtp" | "resend"; anything else is a clear 400. Secrets are never written to any
     # log — the audit below masks them.
     before = {k: await _get_setting(db, k)
-              for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (EMAIL_PROVIDER_KEY,)}
+              for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (OTP_EXPIRY_KEY, EMAIL_PROVIDER_KEY)}
     data = body.model_dump(exclude_unset=True)
     templates_data = data.pop("templates", None)
     saved_keys: list[str] = []
@@ -2004,6 +2015,13 @@ async def patch_email_settings(
                 f"OTP code length must be between {OTP_LENGTH_MIN} and "
                 f"{OTP_LENGTH_MAX} digits.",
                 f"Enter a number from {OTP_LENGTH_MIN} to {OTP_LENGTH_MAX}.")
+        if key == OTP_EXPIRY_KEY and not (
+                isinstance(value, int) and OTP_EXPIRY_MIN <= value <= OTP_EXPIRY_MAX):
+            raise admin_error(
+                400, "invalid_otp_expiry",
+                f"OTP expiry must be between {OTP_EXPIRY_MIN} and "
+                f"{OTP_EXPIRY_MAX} minutes.",
+                f"Enter a number from {OTP_EXPIRY_MIN} to {OTP_EXPIRY_MAX}.")
         if key == EMAIL_PROVIDER_KEY:
             provider = value.strip().lower() if isinstance(value, str) else ""
             if provider not in mail.EMAIL_PROVIDERS:
@@ -2049,7 +2067,7 @@ async def patch_email_settings(
                 db.add(row)
             updated_keys.append(key)
     after = {k: await _get_setting(db, k)
-             for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (EMAIL_PROVIDER_KEY,)}
+             for k in EMAIL_SETTING_KEYS + OTP_LENGTH_KEYS + (OTP_EXPIRY_KEY, EMAIL_PROVIDER_KEY)}
     await audit_log_write(
         db, admin.email, "settings.email", "email",
         {k: ("********" if k in ("smtp_password", "resend_api_key") and v else v)

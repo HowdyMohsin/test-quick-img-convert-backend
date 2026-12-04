@@ -32,8 +32,31 @@ def test_render_otp_email_html_shell():
     assert "expires in 10 minutes" in html
     assert "If you didn" in html and "ignore this email" in html
     assert "support@quickimgconvert.com" in html
-    # Email-safe: inline styles only, no external CSS or style block.
-    assert "<link" not in html and "<style" not in html
+    # "(click to copy)" sits between the code box and the expiry line,
+    # blue, underlined on hover — and it is a visual affordance only:
+    # NO JavaScript / onclick / clipboard handler anywhere (email
+    # clients strip JavaScript, so a true one-tap copy cannot run
+    # inside the sent email; the code stays plain selectable text).
+    assert "(click to copy)" in html
+    assert html.index("123456") < html.index("(click to copy)") \
+        < html.index("expires in 10 minutes")
+    assert "onclick" not in html.lower() and "<script" not in html.lower()
+    assert ".otp-copy" in html and ".otp-copy:hover" in html
+    assert "text-decoration:underline" in html.replace(" ", "")
+    # Email-safe: inline styles plus the ONE small <style> block that
+    # carries the :hover rule (inline styles cannot do :hover); no
+    # external CSS, no <link>.
+    assert "<link" not in html
+    assert html.count("<style") == 1
+    # A custom expiry renders in the expiry line.
+    custom = render_otp_email_html(
+        title="Verify your email", heading="Verify your email",
+        intro="Use the code below to verify your email address.",
+        code="123456", site_url="https://test-quick-img-convert-frontend.vercel.app",
+        expiry_minutes=25,
+    )
+    assert "expires in 25 minutes" in custom
+    assert "(click to copy)" in custom
 
 
 def test_issue_otp_sends_designed_html(env_client, monkeypatch):
