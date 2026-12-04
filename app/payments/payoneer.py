@@ -47,7 +47,7 @@ class PayoneerProvider(PaymentProvider):
         from app.billing import apply_coupon_to_amount
         total_cents = apply_coupon_to_amount(amount_cents, coupon)
         return {
-            "provider": cls.key,
+            "provider": cls.key, "provider_key": cls.key,
             "label": cls.label,
             "flow": "link",
             "payment_url": cls.payment_url(config),

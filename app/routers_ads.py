@@ -63,6 +63,7 @@ async def get_ads(slots: str = "", page: str = "/",
         "ads": [slot_payload(s) for s in renderable],
         "eligible": True,
         "plan": plan_id,
+        "plan_id": plan_id,
         "house_ad": {
             "title": "Enjoying Quick IMG Convert? Go ad-free with Pro",
             "href": "/pricing",

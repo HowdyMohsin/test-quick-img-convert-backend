@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .admin_auth import get_current_admin, require_csrf
 from .deps import api_error, get_db
-from .models import AdminUser, Coupon, PaymentRequest, Plan, SiteSetting
+from .models import AdminUser, Coupon, PaymentRequest, Plan, PlanPrice, SiteSetting
 from .seed import ANONYMOUS_LIMITS
 
 router = APIRouter(prefix="/admin", tags=["admin-plans"])
@@ -121,14 +121,93 @@ async def _write_audit(db: AsyncSession, request: Request, admin: AdminUser,
 
 # ---------------------------------------------------------------- plan helpers
 
-def _plan_out(plan: Plan) -> dict:
+def _plan_out(plan: Plan, provider_price_ids: dict | None = None) -> dict:
     return {
         "id": plan.id, "name": plan.name,
         "price_cents": plan.price_cents, "price_yearly_cents": plan.price_yearly_cents,
         "currency": plan.currency, "trial_days": plan.trial_days,
         "limits": plan.limits or {}, "featured": plan.featured,
         "active": plan.active, "archived": plan.archived, "sort": plan.sort,
+        # Provider price ids live in the plan_prices table (one row per
+        # plan + provider + interval); the admin form reads/writes them
+        # as {"paddle_monthly": "...", "lemonsqueezy_yearly": "..."}.
+        "provider_price_ids": dict(provider_price_ids or {}),
     }
+
+
+# ---------------------------------------------------------------- provider price ids (M9)
+
+_PRICE_ID_INTERVALS = ("monthly", "yearly")
+
+
+def _parse_price_id_key(key: str) -> tuple[str, str]:
+    """Split an admin form key ('paddle_monthly') into (provider, interval)."""
+    for interval in _PRICE_ID_INTERVALS:
+        suffix = f"_{interval}"
+        if key.endswith(suffix) and len(key) > len(suffix):
+            return key[: -len(suffix)], interval
+    raise api_error(400, "invalid_provider_price_id",
+                    f"Provider price id key '{key}' must end with _monthly or _yearly.",
+                    "Use keys like paddle_monthly or lemonsqueezy_yearly.")
+
+
+def _validate_provider_price_ids(mapping: dict | None) -> None:
+    """Fail fast on a bad provider_price_ids mapping, before any write."""
+    if mapping is None:
+        return
+    if not isinstance(mapping, dict):
+        raise api_error(400, "invalid_provider_price_ids",
+                        "provider_price_ids must be an object.",
+                        "Send price ids as an object, e.g. {\"paddle_monthly\": \"pri_123\"}.")
+    for key, value in mapping.items():
+        _parse_price_id_key(str(key))
+        if value is not None and not isinstance(value, str):
+            raise api_error(400, "invalid_provider_price_id",
+                            f"Provider price id for '{key}' must be a string.",
+                            "Send price ids as text.")
+
+
+async def _plan_prices_map(db: AsyncSession, plan_ids) -> dict[str, dict]:
+    """{plan_id: {provider_interval: provider_price_id}} for the plans."""
+    ids = [p for p in set(plan_ids) if p]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(PlanPrice).where(PlanPrice.plan_id.in_(ids))
+    )).scalars().all()
+    out: dict[str, dict] = {}
+    for row in rows:
+        out.setdefault(row.plan_id, {})[
+            f"{row.provider_key}_{row.interval}"] = row.provider_price_id
+    return out
+
+
+async def _apply_provider_price_ids(db: AsyncSession, plan_id: str,
+                                    mapping: dict | None) -> None:
+    """Upsert plan_prices rows to match the sent mapping. An empty
+    string (or null) clears that price id (deletes the row)."""
+    if mapping is None:
+        return
+    if not isinstance(mapping, dict):
+        raise api_error(400, "invalid_provider_price_ids",
+                        "provider_price_ids must be an object.",
+                        "Send price ids as an object, e.g. {\"paddle_monthly\": \"pri_123\"}.")
+    for key, value in mapping.items():
+        provider_key, interval = _parse_price_id_key(str(key))
+        if value is not None and not isinstance(value, str):
+            raise api_error(400, "invalid_provider_price_id",
+                            f"Provider price id for '{key}' must be a string.",
+                            "Send price ids as text.")
+        value = (value or "").strip()
+        row = await db.get(PlanPrice, (plan_id, provider_key, interval))
+        if not value:
+            if row is not None:
+                await db.delete(row)
+        elif row is None:
+            db.add(PlanPrice(plan_id=plan_id, provider_key=provider_key,
+                             interval=interval, provider_price_id=value))
+        else:
+            row.provider_price_id = value
 
 
 async def _limits_by_plan(db: AsyncSession) -> dict[str, dict]:
@@ -174,6 +253,7 @@ class PlanCreate(BaseModel):
     limits: dict = Field(default_factory=dict)
     featured: int = 0
     sort: int = 0
+    provider_price_ids: dict = Field(default_factory=dict)
 
 
 class PlanUpdate(BaseModel):
@@ -186,6 +266,7 @@ class PlanUpdate(BaseModel):
     featured: int | None = None
     active: bool | None = None
     sort: int | None = None
+    provider_price_ids: dict | None = None
 
 
 class CouponCreate(BaseModel):
@@ -219,7 +300,9 @@ class CouponUpdate(BaseModel):
 async def list_plans(db: AsyncSession = Depends(get_db),
                      admin: AdminUser = Depends(get_current_admin)):
     result = await db.execute(select(Plan).order_by(Plan.sort))
-    return {"plans": [_plan_out(p) for p in result.scalars().all()]}
+    plans = result.scalars().all()
+    prices = await _plan_prices_map(db, [p.id for p in plans])
+    return {"plans": [_plan_out(p, prices.get(p.id, {})) for p in plans]}
 
 
 @router.post("/plans")
@@ -234,13 +317,18 @@ async def create_plan(body: PlanCreate, request: Request,
                 price_yearly_cents=body.price_yearly_cents, currency=body.currency,
                 trial_days=body.trial_days, limits=body.limits,
                 featured=body.featured, sort=body.sort)
+    _validate_provider_price_ids(body.provider_price_ids)
     db.add(plan)
     await db.commit()
-    await _write_audit(db, request, admin, "plan.create", f"plan:{plan.id}", None, _plan_out(plan))
+    await _apply_provider_price_ids(db, plan.id, body.provider_price_ids)
+    await db.commit()
+    prices = await _plan_prices_map(db, [plan.id])
+    out = _plan_out(plan, prices.get(plan.id, {}))
+    await _write_audit(db, request, admin, "plan.create", f"plan:{plan.id}", None, out)
     await db.commit()
     limits = await _limits_by_plan(db)
     warning = ordering_warning(limits)
-    return {"plan": _plan_out(plan), "warning": warning}
+    return {"plan": out, "warning": warning}
 
 
 @router.patch("/plans/{plan_id}")
@@ -251,15 +339,24 @@ async def update_plan(plan_id: str, body: PlanUpdate, request: Request,
     plan = await db.get(Plan, plan_id)
     if plan is None:
         raise api_error(404, "not_found", "That plan was not found.", "Check the plan id.")
-    before = _plan_out(plan)
-    for field_name, value in body.model_dump(exclude_unset=True).items():
+    prices_before = await _plan_prices_map(db, [plan.id])
+    before = _plan_out(plan, prices_before.get(plan.id, {}))
+    data = body.model_dump(exclude_unset=True)
+    price_ids = data.pop("provider_price_ids", None)
+    _validate_provider_price_ids(price_ids)
+    for field_name, value in data.items():
         setattr(plan, field_name, value)
     await db.commit()
-    await _write_audit(db, request, admin, "plan.update", f"plan:{plan.id}", before, _plan_out(plan))
+    if price_ids is not None:
+        await _apply_provider_price_ids(db, plan_id, price_ids)
+        await db.commit()
+    prices = await _plan_prices_map(db, [plan.id])
+    after = _plan_out(plan, prices.get(plan.id, {}))
+    await _write_audit(db, request, admin, "plan.update", f"plan:{plan.id}", before, after)
     await db.commit()
     limits = await _limits_by_plan(db)
     warning = ordering_warning(limits)
-    return {"plan": _plan_out(plan), "warning": warning}
+    return {"plan": after, "warning": warning}
 
 
 @router.post("/plans/{plan_id}/archive")
@@ -270,16 +367,17 @@ async def archive_plan(plan_id: str, request: Request,
     plan = await db.get(Plan, plan_id)
     if plan is None:
         raise api_error(404, "not_found", "That plan was not found.", "Check the plan id.")
-    before = _plan_out(plan)
+    prices = await _plan_prices_map(db, [plan.id])
+    before = _plan_out(plan, prices.get(plan.id, {}))
     plan.archived = True
     plan.active = False
     await db.commit()
-    await _write_audit(db, request, admin, "plan.archive", f"plan:{plan.id}", before, _plan_out(plan))
+    await _write_audit(db, request, admin, "plan.archive", f"plan:{plan.id}", before, _plan_out(plan, prices.get(plan.id, {})))
     await db.commit()
     # Existing subscribers keep the archived plan (grandfathering):
     # subscriptions keep pointing at plan_id; only new signups and
     # checkout hide archived plans.
-    return {"plan": _plan_out(plan),
+    return {"plan": _plan_out(plan, prices.get(plan.id, {})),
             "message": "Plan archived. Existing subscribers keep it."}
 
 

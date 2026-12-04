@@ -103,7 +103,7 @@ class PaddleProvider(PaymentProvider):
                       "Ask the site owner to add the Paddle price for this plan.")
         token = str((config or {}).get("client_token") or "")
         return {
-            "provider": cls.key,
+            "provider": cls.key, "provider_key": cls.key,
             "flow": "auto",
             "mode": "paddle_js",
             "client_token": token,

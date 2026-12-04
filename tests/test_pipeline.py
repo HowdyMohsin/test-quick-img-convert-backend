@@ -357,7 +357,8 @@ def test_editor_access_by_plan(app_and_client, plan, allowed):
     app.state.plan_resolver = lambda owner, p=plan: p
     resp = client.get("/v1/editor/access")
     assert resp.status_code == 200
-    assert resp.json() == {"plan": plan, "editor_allowed": allowed}
+    assert resp.json() == {"plan": plan, "plan_id": plan,
+                          "editor_allowed": allowed}
 
 
 def test_editor_file_locked_for_anonymous_and_free(app_and_client):

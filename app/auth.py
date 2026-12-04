@@ -574,7 +574,9 @@ def _public_user(user: User) -> dict:
         "email": user.email,
         "display_name": user.display_name,
         "plan": user.plan,
+        "plan_id": user.plan,
         "email_verified": user.email_verified_at is not None,
+        "email_verified_at": user.email_verified_at.isoformat() if user.email_verified_at else None,
         "banned": user.banned,
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }

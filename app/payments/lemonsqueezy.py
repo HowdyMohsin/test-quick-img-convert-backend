@@ -80,7 +80,7 @@ class LemonSqueezyProvider(PaymentProvider):
             params["checkout[discount_code]"] = str(getattr(coupon, "code", ""))
         query = urllib.parse.urlencode(params)
         return {
-            "provider": cls.key,
+            "provider": cls.key, "provider_key": cls.key,
             "flow": "auto",
             "mode": "hosted_url",
             "checkout_url": (

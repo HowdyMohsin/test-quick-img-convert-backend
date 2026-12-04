@@ -455,7 +455,7 @@ async def editor_access_endpoint(owner: dict = Depends(_resolve_owner)):
     # Effective limits were already resolved by _resolve_owner (database
     # Plan row over PLAN_LIMITS defaults, via _plan_limits for signed-in
     # users and _anonymous_limits for anonymous visitors).
-    return {"plan": owner["plan"],
+    return {"plan": owner["plan"], "plan_id": owner["plan"],
             "editor_allowed": bool(owner["limits"].get("editor", False))}
 
 

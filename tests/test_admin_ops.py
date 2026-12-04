@@ -124,7 +124,8 @@ def test_admin_reports_overview(client):
         {"error_code": "engine_missing", "code": "engine_missing",
          "pair_slug": "mp3-to-wav", "count": 1}]
     assert d["revenue_by_provider"] == [
-        {"provider_key": "easypaisa", "plan": "pro", "amount_cents": 900}]
+        {"provider_key": "easypaisa", "plan": "pro", "plan_id": "pro",
+         "amount_cents": 900}]
     assert d["funnel"]["anonymous"] == 2
     assert d["funnel"]["free"] == 1
     assert d["funnel"]["paid"] == 1

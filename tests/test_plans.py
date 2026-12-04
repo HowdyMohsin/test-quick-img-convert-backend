@@ -396,3 +396,51 @@ def test_admin_coupons_crud(env_client):
     r = c.post("/admin/coupons/SAVE20/deactivate", headers=headers)
     assert r.status_code == 200
     assert r.json()["coupon"]["active"] is False
+
+
+def test_m9_plan_provider_price_ids_round_trip(env_client):
+    c = env_client
+    headers = _make_admin_client(c)
+
+    r = c.get("/admin/plans", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["plans"][0]["provider_price_ids"] == {}
+
+    # Set all four admin form keys; GET must return them back.
+    sent = {"paddle_monthly": "pri_123", "paddle_yearly": "pri_456",
+            "lemonsqueezy_monthly": "var_789",
+            "lemonsqueezy_yearly": "var_012"}
+    r = c.patch("/admin/plans/basic", json={"provider_price_ids": sent},
+                headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["plan"]["provider_price_ids"] == sent
+    r = c.get("/admin/plans", headers=headers)
+    basic = [p for p in r.json()["plans"] if p["id"] == "basic"][0]
+    assert basic["provider_price_ids"] == sent
+
+    # Empty string clears just that price id; the others survive.
+    r = c.patch("/admin/plans/basic",
+                json={"provider_price_ids": {"paddle_monthly": ""}},
+                headers=headers)
+    assert r.status_code == 200, r.text
+    assert "paddle_monthly" not in r.json()["plan"]["provider_price_ids"]
+    assert r.json()["plan"]["provider_price_ids"]["paddle_yearly"] == "pri_456"
+    assert r.json()["plan"]["provider_price_ids"]["lemonsqueezy_monthly"] == "var_789"
+
+    # A key that is not <provider>_<monthly|yearly> is rejected, and the
+    # stored ids are untouched by the failed update.
+    r = c.patch("/admin/plans/basic",
+                json={"provider_price_ids": {"bogus": "x"}}, headers=headers)
+    assert r.status_code == 400, r.text
+    r = c.get("/admin/plans", headers=headers)
+    basic = [p for p in r.json()["plans"] if p["id"] == "basic"][0]
+    assert basic["provider_price_ids"]["paddle_yearly"] == "pri_456"
+
+    # Create accepts provider_price_ids too.
+    r = c.post("/admin/plans",
+               json={"id": "team", "name": "Team", "price_cents": 1500,
+                     "price_yearly_cents": 15000, "limits": {"daily": 500},
+                     "provider_price_ids": {"paddle_monthly": "pri_team"}},
+               headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["plan"]["provider_price_ids"] == {"paddle_monthly": "pri_team"}

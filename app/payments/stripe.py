@@ -176,7 +176,7 @@ class StripeProvider(PaymentProvider):
                       "Stripe did not return a checkout URL.",
                       "Check the Stripe test keys in the admin panel.")
         return {
-            "provider": cls.key,
+            "provider": cls.key, "provider_key": cls.key,
             "flow": "auto",
             "mode": "hosted_url",
             "checkout_url": url,

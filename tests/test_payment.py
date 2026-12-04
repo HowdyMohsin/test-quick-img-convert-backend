@@ -765,3 +765,170 @@ def test_grace_sweep_expires_via_subscription_ended_template(client, monkeypatch
         assert s.get(Subscription, sub_id).status == "expired"
     assert any(c["key"] == "subscription_ended" and c["to"] == "pro@example.com"
                for c in calls)
+
+
+
+def _ensure_coupon(code):
+    """Test-only coupon with a generous per-user limit (the shared module
+    DB already spent user-1's single use of the seeded PERCENT10)."""
+    from app.billing import Coupon
+    with Session(ENGINE) as sess:
+        if sess.get(Coupon, code) is None:
+            sess.add(Coupon(code=code, type="percent", value=10,
+                            plans=["basic", "pro"], intervals=["both"],
+                            recurring=False, max_uses=1000, used=0,
+                            per_user_limit=1000, active=True))
+            sess.commit()
+
+
+# ------------------------------------------------- field-name fixes (M1-M12)
+
+def test_m1_public_user_and_user_dict_return_both_verified_keys():
+    from types import SimpleNamespace
+
+    from app.auth import _public_user
+    from app.routers_admin import _user_dict
+
+    now = datetime.now(timezone.utc)
+    verified = SimpleNamespace(
+        id="u1", email="v@example.com", display_name="V", plan="pro",
+        email_verified_at=now, banned=False, created_at=now,
+        ban_reason=None, last_login_at=now, last_seen_at=now)
+    d = _public_user(verified)
+    assert d["email_verified"] is True
+    assert d["email_verified_at"] == now.isoformat()
+    assert d["plan"] == "pro" and d["plan_id"] == "pro"
+    d = _user_dict(verified)
+    assert d["email_verified"] is True
+    assert d["email_verified_at"] == now.isoformat()
+    assert d["plan"] == "pro" and d["plan_id"] == "pro"
+
+    unverified = SimpleNamespace(
+        id="u2", email="n@example.com", display_name="N", plan="free",
+        email_verified_at=None, banned=False, created_at=now,
+        ban_reason=None, last_login_at=None, last_seen_at=None)
+    d = _public_user(unverified)
+    assert d["email_verified"] is False
+    assert d["email_verified_at"] is None
+    d = _user_dict(unverified)
+    assert d["email_verified"] is False
+    assert d["email_verified_at"] is None
+
+
+def test_m2_m3_m4_m10_payment_history_keys(client):
+    _ensure_coupon("MISMATCH10")
+    r = _submit(client, "TXN-HIST-1", coupon="MISMATCH10")
+    assert r.status_code == 200, r.text
+    req_id = r.json()["id"]
+    # The submit response itself carries both name forms (M10).
+    assert r.json()["plan"] == "basic" and r.json()["plan_id"] == "basic"
+    assert r.json()["provider"] == "manual_jazzcash"
+    assert r.json()["provider_key"] == "manual_jazzcash"
+    r = client.post(f"/admin/payments/requests/{req_id}/approve",
+                    json={"admin_note": "verified"})
+    assert r.status_code == 200, r.text
+    receipt_no = r.json()["receipt_no"]
+
+    r = client.get("/v1/payments/history")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    reqs = [x for x in body["requests"] if x["reference"] == "TXN-HIST-1"]
+    assert len(reqs) == 1
+    req = reqs[0]
+    # M3/M4/M10: the pending row the account page renders.
+    assert req["provider_key"] == "manual_jazzcash"
+    assert req["provider"] == "manual_jazzcash"
+    assert int(req["display_amount"]) == 1010  # $3.60 x 280 = 1008 -> 1010 PKR
+    assert req["plan"] == "basic" and req["plan_id"] == "basic"
+    # M11: canonical coupon_code on the user-facing history too.
+    assert req["coupon_code"] == "MISMATCH10"
+    # M2: the approved payment shows up under `payments` with the
+    # fields the account page renders (receipt link, amount, status).
+    pays = [x for x in body["payments"] if x["receipt_no"] == receipt_no]
+    assert len(pays) == 1
+    assert pays[0]["status"] == "approved"
+    assert pays[0]["amount_cents"] == 360
+    assert pays[0]["plan_id"] == "basic"
+    assert pays[0]["provider_key"] == "manual_jazzcash"
+    # Subscriptions carry both name forms (M10).
+    subs = [x for x in body["subscriptions"] if x["plan_id"] == "basic"]
+    assert subs and subs[0]["provider_key"] == "manual_jazzcash"
+    assert subs[0]["plan"] == "basic"
+
+
+def test_m7_m8_m11_m12_admin_request_and_subscription_keys(client):
+    _ensure_coupon("MISMATCH10")
+    r = _submit(client, "TXN-ADMINKEYS-1", coupon="MISMATCH10")
+    assert r.status_code == 200, r.text
+    req_id = r.json()["id"]
+    r = client.post(f"/admin/payments/requests/{req_id}/approve",
+                    json={"admin_note": "verified"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # M7/M12 on the approve response: email + display plan name.
+    assert body["user_email"] == "buyer@example.com"
+    assert body["plan_name"] == "Basic"
+    assert body["plan"] == "basic" and body["plan_id"] == "basic"
+    assert body["provider"] == "manual_jazzcash"
+    assert body["provider_key"] == "manual_jazzcash"
+    # M11: coupon_code canonical, coupon kept as the alias.
+    assert body["coupon_code"] == "MISMATCH10"
+    assert body["coupon"] == "MISMATCH10"
+
+    r = client.get("/admin/payments/requests")
+    assert r.status_code == 200, r.text
+    row = [x for x in r.json()["requests"]
+           if x["reference"] == "TXN-ADMINKEYS-1"][0]
+    assert row["user_email"] == "buyer@example.com"
+    assert row["plan_name"] == "Basic"
+    assert row["provider_key"] == "manual_jazzcash"
+    assert row["coupon_code"] == "MISMATCH10"
+
+    r = client.get(f"/admin/payments/requests/{req_id}")
+    assert r.status_code == 200, r.text
+    assert r.json()["user_email"] == "buyer@example.com"
+    assert r.json()["plan_name"] == "Basic"
+
+    r = client.get("/admin/payments/subscriptions")
+    assert r.status_code == 200, r.text
+    subs = [x for x in r.json()["subscriptions"]
+            if x["user_id"] == "user-1" and x["plan_id"] == "basic"]
+    assert subs, r.text
+    sub = subs[0]
+    # M8/M5/M10 on the subscriptions list.
+    assert sub["user_email"] == "buyer@example.com"
+    assert sub["provider_key"] == "manual_jazzcash"
+    assert sub["provider"] == "manual_jazzcash"
+    assert sub["plan"] == "basic" and sub["plan_id"] == "basic"
+    assert sub["plan_name"] == "Basic"
+
+
+def test_m11_coupon_code_accepted_as_input_alias(client):
+    _ensure_coupon("ALIAS10")
+    # Checkout accepts coupon_code (canonical) as well as coupon.
+    r = client.post("/v1/payments/checkout",
+                    json={"plan": "basic", "interval": "monthly",
+                          "provider": "manual_jazzcash",
+                          "coupon_code": "ALIAS10"})
+    assert r.status_code == 200, r.text
+    assert r.json()["coupon_code"] == "ALIAS10"
+    assert r.json()["provider_key"] == "manual_jazzcash"
+    r = client.post("/v1/payments/checkout",
+                    json={"plan": "basic", "interval": "monthly",
+                          "provider": "manual_jazzcash",
+                          "coupon_code": "NOPE"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == "coupon_invalid"
+
+    # Manual submit accepts coupon_code as a form field too.
+    r = client.post("/v1/payments/manual/submit",
+                    data={"plan": "basic", "interval": "monthly",
+                          "provider": "manual_jazzcash",
+                          "reference": "TXN-COUPON-ALIAS-1",
+                          "coupon_code": "ALIAS10"})
+    assert r.status_code == 200, r.text
+    from app.billing import PaymentRequest
+    with Session(ENGINE) as s:
+        req = s.query(PaymentRequest).filter_by(
+            reference="TXN-COUPON-ALIAS-1").one()
+        assert req.coupon_code == "ALIAS10"

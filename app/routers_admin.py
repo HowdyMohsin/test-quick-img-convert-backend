@@ -476,9 +476,11 @@ def _user_dict(user) -> dict:
         "email": user.email,
         "display_name": getattr(user, "display_name", None),
         "plan": getattr(user, "plan", "free"),
+        "plan_id": getattr(user, "plan", "free"),
         "banned": bool(getattr(user, "banned", False)),
         "ban_reason": getattr(user, "ban_reason", None),
         "email_verified": bool(getattr(user, "email_verified_at", None)),
+        "email_verified_at": user.email_verified_at.isoformat() if getattr(user, "email_verified_at", None) else None,
         "created_at": user.created_at.isoformat() if getattr(user, "created_at", None) else None,
         "last_login_at": user.last_login_at.isoformat() if getattr(user, "last_login_at", None) else None,
         "last_seen_at": user.last_seen_at.isoformat() if getattr(user, "last_seen_at", None) else None,
@@ -1152,17 +1154,19 @@ async def delete_user(
 ):
     """Permanently delete a regular user and all of their data.
 
-    Cleanup mirrors POST /v1/me/delete (app/main.py): active /
-    past_due / trialing subscriptions are canceled, the user's jobs
+    Cleanup mirrors POST /v1/me/delete (app/main.py): the user's jobs
     and uploads are deleted together with their files, and sessions,
     notifications and auth artifacts are deleted. Then the user row
     itself is deleted.
 
     One deliberate difference from /v1/me/delete: that endpoint
     anonymizes the user row and can therefore keep payment requests
-    (they only reference the user id). A hard row delete cannot keep
-    rows that reference users.id, so payment requests are deleted
-    too — otherwise PostgreSQL would refuse the delete.
+    and subscriptions (they only reference the user id). A hard row
+    delete cannot keep rows that reference users.id, so payment
+    requests AND subscriptions are deleted too — otherwise
+    PostgreSQL would refuse the delete: subscriptions.user_id is a
+    NOT NULL foreign key to users.id with no cascade, so merely
+    canceling the subscriptions (rows kept) fails live with a 500.
     Admin accounts, and the signed-in admin themself, cannot be
     deleted this way (403).
     """
@@ -1186,19 +1190,17 @@ async def delete_user(
         )
     before = {"email": user.email, "display_name": user.display_name, "plan": user.plan}
     data_dir = get_settings().data_dir
-    # Cancel any active subscription (rows are kept, like /v1/me/delete).
+    # Subscriptions are DELETED, not just canceled: subscriptions.user_id
+    # is a NOT NULL FK to users.id with no cascade, so keeping the rows
+    # makes PostgreSQL refuse the user delete (IntegrityError -> 500).
+    # Every subscription row for the user goes, active or not.
     subs = (
         await db.execute(
-            select(Subscription).where(
-                Subscription.user_id == user.id,
-                Subscription.status.in_(["active", "past_due", "trialing"]),
-            )
+            select(Subscription).where(Subscription.user_id == user.id)
         )
     ).scalars().all()
     for sub in subs:
-        sub.status = "canceled"
-        sub.cancel_at_period_end = False
-        db.add(sub)
+        await db.delete(sub)
     # Jobs + their output files.
     jobs = (
         await db.execute(select(Job).where(Job.user_id == user.id))
@@ -1251,7 +1253,7 @@ async def delete_user(
         {
             "deleted": True,
             "email": user.email,
-            "subscriptions_canceled": len(subs),
+            "subscriptions_deleted": len(subs),
             "jobs_deleted": len(jobs),
             "uploads_deleted": len(uploads),
             "sessions_deleted": len(sessions),
@@ -2604,6 +2606,7 @@ async def report_overview(
         "daily": daily,
         "revenue_by_provider": [
             {"provider_key": r.provider_key, "plan": r.plan_id,
+             "plan_id": r.plan_id,
              "amount_cents": int(r.amount_cents or 0)}
             for r in revenue_rows
         ],

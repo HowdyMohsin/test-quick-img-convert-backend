@@ -53,6 +53,8 @@ class CheckoutBody(BaseModel):
     interval: str = "monthly"
     provider: str
     coupon: Optional[str] = None
+    # Canonical name is coupon_code; `coupon` stays accepted as an alias.
+    coupon_code: Optional[str] = None
 
 
 class CancelBody(BaseModel):
@@ -159,8 +161,9 @@ async def checkout(body: CheckoutBody, request: Request,
                   f"{cls.label} is not available right now.",
                   "Choose another payment method.")
     coupon = None
-    if body.coupon:
-        coupon = await validate_coupon(db, models, body.coupon, plan.id,
+    coupon_code = body.coupon_code or body.coupon
+    if coupon_code:
+        coupon = await validate_coupon(db, models, coupon_code, plan.id,
                                        body.interval, user_id=user.id)
         can_apply, reason = cls.supports_coupon(coupon) if cls.flow == "auto" else (True, "")
         if cls.flow == "auto" and not can_apply:
@@ -190,6 +193,9 @@ async def checkout(body: CheckoutBody, request: Request,
         amount_cents=total_cents, coupon=coupon, config=config,
         provider_price_id=provider_price_id)
     result["plan"] = plan.id
+    result["plan_id"] = plan.id
+    result["provider"] = cls.key
+    result["provider_key"] = cls.key
     result["interval"] = body.interval
     result["total_cents"] = total_cents
     result["original_cents"] = base_cents
@@ -203,6 +209,7 @@ async def manual_submit(
         plan: str = Form(...), interval: str = Form("monthly"),
         provider: str = Form(...), reference: str = Form(...),
         note: Optional[str] = Form(None), coupon: Optional[str] = Form(None),
+        coupon_code: Optional[str] = Form(None),
         proof: Optional[UploadFile] = File(None),
         user=Depends(get_current_user), db=Depends(get_db)):
     models = _models()
@@ -227,6 +234,7 @@ async def manual_submit(
                   f"{cls.label} is not available right now.",
                   "Choose another payment method.")
     coupon_obj = None
+    coupon = coupon_code or coupon
     if coupon:
         coupon_obj = await validate_coupon(db, models, coupon, plan_obj.id,
                                            interval, user_id=user.id)
@@ -305,7 +313,8 @@ async def manual_submit(
     await db.commit()
     return {
         "id": req.id, "status": req.status, "provider": req.provider_key,
-        "plan": req.plan_id, "interval": req.interval,
+        "provider_key": req.provider_key,
+        "plan": req.plan_id, "plan_id": req.plan_id, "interval": req.interval,
         "amount_cents": req.amount_cents,
         "display_amount": req.display_amount,
         "display_currency": "USDT" if cls.key == "manual_usdt" else "PKR",
@@ -354,15 +363,19 @@ async def payment_history(user=Depends(get_current_user), db=Depends(get_db)):
     )).scalars().all()
     return {
         "requests": [{
-            "id": r.id, "provider": r.provider_key, "plan": r.plan_id,
+            "id": r.id, "provider": r.provider_key, "provider_key": r.provider_key,
+            "plan": r.plan_id, "plan_id": r.plan_id,
             "interval": r.interval, "status": r.status,
-            "amount_cents": r.amount_cents, "reference": r.reference,
+            "amount_cents": r.amount_cents, "display_amount": r.display_amount,
+            "coupon_code": getattr(r, "coupon_code", None),
+            "reference": r.reference,
             "receipt_no": r.receipt_no, "admin_note": r.admin_note,
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
         } for r in requests],
         "subscriptions": [{
-            "id": s.id, "plan": s.plan_id, "provider": s.provider_key,
+            "id": s.id, "plan": s.plan_id, "plan_id": s.plan_id,
+            "provider": s.provider_key, "provider_key": s.provider_key,
             "interval": s.interval, "status": s.status,
             "cancel_at_period_end": s.cancel_at_period_end,
             "current_period_end": s.current_period_end.isoformat()
@@ -370,6 +383,19 @@ async def payment_history(user=Depends(get_current_user), db=Depends(get_db)):
             "grace_ends_at": s.grace_ends_at.isoformat()
             if s.grace_ends_at else None,
         } for s in subs],
+        # The account page reads d.payments (approved/completed payment
+        # records with receipt links); requests/subscriptions stay for
+        # compatibility with the other readers.
+        "payments": [{
+            "id": r.id, "provider": r.provider_key, "provider_key": r.provider_key,
+            "plan": r.plan_id, "plan_id": r.plan_id,
+            "interval": r.interval, "status": r.status,
+            "amount_cents": r.amount_cents, "display_amount": r.display_amount,
+            "coupon_code": getattr(r, "coupon_code", None),
+            "reference": r.reference, "receipt_no": r.receipt_no,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+        } for r in requests if r.status == "approved"],
     }
 
 

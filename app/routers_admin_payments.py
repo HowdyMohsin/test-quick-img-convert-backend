@@ -92,11 +92,20 @@ def _admin_email(admin: Any) -> str:
     return getattr(admin, "email", "admin") or "admin"
 
 
-def _request_payload(req: Any, plan_name: Optional[str] = None) -> dict:
+def _request_payload(req: Any, plan_name: Optional[str] = None,
+                     user_email: Optional[str] = None) -> dict:
     return {
-        "id": req.id, "user_id": req.user_id, "plan": req.plan_id,
-        "plan_name": plan_name, "interval": req.interval,
-        "provider": req.provider_key, "coupon": req.coupon_code,
+        "id": req.id, "user_id": req.user_id,
+        "user_email": user_email,
+        "plan": req.plan_id, "plan_id": req.plan_id,
+        # Dashboard reads plan_name || plan: fall back to the plan id
+        # when the plan row is gone, so the key is always present.
+        "plan_name": plan_name if plan_name is not None else req.plan_id,
+        "interval": req.interval,
+        "provider": req.provider_key, "provider_key": req.provider_key,
+        # Canonical name is coupon_code (the DB column); `coupon` stays
+        # as the legacy alias.
+        "coupon": req.coupon_code, "coupon_code": req.coupon_code,
         "amount_cents": req.amount_cents, "currency": req.currency,
         "display_amount": req.display_amount, "fx_rate": req.fx_rate,
         "reference": req.reference, "note": req.note,
@@ -106,6 +115,43 @@ def _request_payload(req: Any, plan_name: Optional[str] = None) -> dict:
         "resolved_at": req.resolved_at.isoformat() if req.resolved_at else None,
         "resolved_by": req.resolved_by,
     }
+
+
+async def _user_email_map(db, user_ids) -> dict:
+    """{user_id: email} for the given ids; missing users are absent."""
+    models = resolve_models()
+    ids = [str(u) for u in set(user_ids) if u]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(models.User.id, models.User.email).where(
+            models.User.id.in_(ids))
+    )).all()
+    return {str(r[0]): r[1] for r in rows}
+
+
+async def _plan_name_map(db, plan_ids) -> dict:
+    """{plan_id: display name} for the given ids; missing plans absent."""
+    models = resolve_models()
+    ids = [p for p in set(plan_ids) if p]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(models.Plan.id, models.Plan.name).where(
+            models.Plan.id.in_(ids))
+    )).all()
+    return {r[0]: r[1] for r in rows}
+
+
+async def _enriched_request_payload(db, req: Any) -> dict:
+    """_request_payload with user_email + plan_name resolved from the DB."""
+    emails = await _user_email_map(db, [req.user_id])
+    names = await _plan_name_map(db, [req.plan_id])
+    return _request_payload(
+        req,
+        plan_name=names.get(req.plan_id, req.plan_id),
+        user_email=emails.get(str(req.user_id)),
+    )
 
 
 # ---------------------------------------------------------------- requests
@@ -118,8 +164,15 @@ async def list_requests(status: Optional[str] = None,
     if status:
         query = query.where(models.PaymentRequest.status == status)
     rows = (await db.execute(query.limit(200))).scalars().all()
-    return {"requests": [_request_payload(r) for r in rows],
-            "pending_count": sum(1 for r in rows if r.status == "pending")}
+    emails = await _user_email_map(db, [r.user_id for r in rows])
+    names = await _plan_name_map(db, [r.plan_id for r in rows])
+    return {"requests": [
+        _request_payload(
+            r,
+            plan_name=names.get(r.plan_id, r.plan_id),
+            user_email=emails.get(str(r.user_id)),
+        ) for r in rows],
+        "pending_count": sum(1 for r in rows if r.status == "pending")}
 
 
 @router.get("/requests/{request_id}")
@@ -132,7 +185,7 @@ async def get_request(request_id: str, admin=Depends(get_current_admin),
     if req is None:
         raise err(404, "not_found", "That payment request was not found.",
                   "Check the request and try again.")
-    return _request_payload(req)
+    return await _enriched_request_payload(db, req)
 
 
 @router.post("/requests/{request_id}/approve")
@@ -216,7 +269,7 @@ async def approve_request(request_id: str, body: ApproveBody,
                        {"status": "approved", "receipt_no": receipt_no},
                        ip=client_ip(http_request))
     await db.commit()
-    return _request_payload(req, plan_name=plan.name)
+    return _request_payload(req, plan_name=plan.name, user_email=user.email)
 
 
 @router.post("/requests/{request_id}/reject")
@@ -270,7 +323,7 @@ async def reject_request(request_id: str, body: RejectBody,
                        {"status": "rejected", "reason": body.reason},
                        ip=client_ip(http_request))
     await db.commit()
-    return _request_payload(req)
+    return await _enriched_request_payload(db, req)
 
 
 @router.post("/requests/{request_id}/expire")
@@ -296,7 +349,7 @@ async def expire_request(request_id: str, http_request: Request,
                        f"payment_request:{req.id}", before,
                        {"status": "expired"}, ip=client_ip(http_request))
     await db.commit()
-    return _request_payload(req)
+    return await _enriched_request_payload(db, req)
 
 
 # ------------------------------------------------------------ subscriptions
@@ -309,9 +362,15 @@ async def list_subscriptions(status: Optional[str] = None,
     if status:
         query = query.where(models.Subscription.status == status)
     rows = (await db.execute(query.limit(200))).scalars().all()
+    emails = await _user_email_map(db, [s.user_id for s in rows])
+    names = await _plan_name_map(db, [s.plan_id for s in rows])
     return {"subscriptions": [{
-        "id": s.id, "user_id": s.user_id, "plan": s.plan_id,
-        "provider": s.provider_key, "provider_sub_id": s.provider_sub_id,
+        "id": s.id, "user_id": s.user_id,
+        "user_email": emails.get(str(s.user_id)),
+        "plan": s.plan_id, "plan_id": s.plan_id,
+        "plan_name": names.get(s.plan_id, s.plan_id),
+        "provider": s.provider_key, "provider_key": s.provider_key,
+        "provider_sub_id": s.provider_sub_id,
         "interval": s.interval, "status": s.status,
         "cancel_at_period_end": s.cancel_at_period_end,
         "current_period_end": s.current_period_end.isoformat()
@@ -485,7 +544,8 @@ async def webhook_log(provider: Optional[str] = None,
         query = query.where(models.WebhookEvent.status == status)
     rows = (await db.execute(query.limit(200))).scalars().all()
     return {"events": [{
-        "provider": r.provider_key, "event_id": r.event_id, "type": r.type,
+        "provider": r.provider_key, "provider_key": r.provider_key,
+        "event_id": r.event_id, "type": r.type,
         "status": r.status, "error": r.error,
         "received_at": r.received_at.isoformat() if r.received_at else None,
         "payload": r.payload,

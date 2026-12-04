@@ -96,7 +96,7 @@ class ManualProvider(PaymentProvider):
         config = config or {}
         total_cents = apply_coupon_to_amount(amount_cents, coupon)
         payload: dict[str, Any] = {
-            "provider": cls.key,
+            "provider": cls.key, "provider_key": cls.key,
             "label": cls.label,
             "flow": "manual",
             "fields": cls.instruction_fields(config),
