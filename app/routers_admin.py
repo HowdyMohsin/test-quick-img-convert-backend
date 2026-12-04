@@ -28,9 +28,7 @@ import json
 import math
 import os
 import re
-import smtplib
 from datetime import date, datetime, time, timedelta, timezone
-from email.message import EmailMessage
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -70,8 +68,9 @@ from app.admin_auth import (
     require_csrf,
     validate_admin_password,
 )
+from app import mail
 from app.audit import audit as audit_log_write, diff_dicts
-from app.deps import DEFAULT_SITE_URL
+from app.deps import DEFAULT_SITE_URL, get_settings
 from app.pipeline import PLAN_LIMITS
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -1329,10 +1328,16 @@ LIMITS_SETTING_KEYS = (
     "max_upload_mb", "max_batch_files",
 )
 
-EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link")
+EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code")
 
-SMTP_SETTING_KEYS = ("smtp_host", "smtp_port", "smtp_user", "smtp_password",
-                     "smtp_from", "smtp_use_tls")
+# SMTP has ONE source of truth: the environment variables (SMTP_HOST /
+# SMTP_PORT / SMTP_USER / SMTP_PASSWORD / SMTP_FROM, read in
+# app/deps.py). The admin panel used to keep a second, duplicate SMTP
+# store in the database — "Save SMTP" wrote there and real sending
+# ignored it, so the form changed nothing. The DB keys are gone: GET
+# below reports the env values read-only (password masked) and PATCH
+# only edits email templates. There is no other email provider in the
+# codebase (no Resend / SendGrid / Mailgun / Postmark / SES).
 
 
 class GeneralSettingsBody(BaseModel):
@@ -1364,12 +1369,9 @@ class LimitsSettingsBody(BaseModel):
 
 
 class EmailSettingsBody(BaseModel):
-    smtp_host: Optional[str] = None
-    smtp_port: Optional[int] = None
-    smtp_user: Optional[str] = None
-    smtp_password: Optional[str] = None
-    smtp_from: Optional[str] = None
-    smtp_use_tls: Optional[bool] = None
+    # SMTP fields are intentionally NOT here any more: SMTP lives in
+    # the environment only (see the note above). Extra smtp_* fields in
+    # a request are ignored.
     templates: Optional[list] = None  # [{key, subject, body}]
 
 
@@ -1637,17 +1639,22 @@ async def get_email_settings(
     db: AsyncSession = Depends(get_db),
     admin=Depends(require_admin("settings", "read")),
 ):
-    smtp = {}
-    for key in SMTP_SETTING_KEYS:
-        value = await _get_setting(db, key)
-        if value is None:
-            value = os.environ.get(key.upper())
-        if key == "smtp_password" and value:
-            value = "********"  # masked: write-only in practice
-        smtp[key] = value
+    # SMTP is read-only here: the values come from the environment
+    # (the only source of truth); the password is masked. Change SMTP
+    # in the hosting environment, not in this panel.
+    settings = get_settings()
+    smtp = {
+        "smtp_host": settings.smtp_host or None,
+        "smtp_port": settings.smtp_port,
+        "smtp_user": settings.smtp_user or None,
+        "smtp_password": "********" if settings.smtp_password else None,
+        "smtp_from": settings.smtp_from or None,
+    }
     templates = (await db.execute(select(EmailTemplate))).scalars().all()
     return {
         "smtp": smtp,
+        "smtp_read_only": True,
+        "smtp_source": "environment",
         "placeholders": ["{" + p + "}" for p in EMAIL_PLACEHOLDERS],
         "templates": [
             {"key": t.key, "subject": t.subject, "body": t.body} for t in templates
@@ -1663,13 +1670,11 @@ async def patch_email_settings(
     admin=Depends(require_admin("settings", "write")),
     _csrf: bool = Depends(require_csrf),
 ):
-    before_smtp = {k: await _get_setting(db, k) for k in SMTP_SETTING_KEYS}
+    # Templates only. SMTP is environment-only (see get_email_settings):
+    # any smtp_* fields in the request are ignored, never stored.
     data = body.model_dump(exclude_unset=True)
     templates_data = data.pop("templates", None)
-    for key, value in data.items():
-        if key == "smtp_password" and value in (None, "", "********"):
-            continue  # masked value means "keep the stored password"
-        await _set_setting(db, key, value)
+    updated_keys: list[str] = []
     if templates_data is not None:
         for item in templates_data:
             key = (item or {}).get("key")
@@ -1689,11 +1694,11 @@ async def patch_email_settings(
                 if "body" in (item or {}):
                     row.body = item["body"]
                 db.add(row)
-    after_smtp = {k: await _get_setting(db, k) for k in SMTP_SETTING_KEYS}
+            updated_keys.append(key)
     await audit_log_write(
         db, admin.email, "settings.email", "email",
-        {k: ("********" if k == "smtp_password" and v else v) for k, v in before_smtp.items()},
-        {k: ("********" if k == "smtp_password" and v else v) for k, v in after_smtp.items()},
+        {"templates": []},
+        {"templates": updated_keys},
         _client_ip(request),
     )
     await db.commit()
@@ -1712,17 +1717,10 @@ async def test_email_settings(
     _csrf: bool = Depends(require_csrf),
     body: Optional[TestEmailBody] = None,
 ):
-    """SMTP check: sends a real message. Defaults to the signed-in admin's
-    own address; pass {"to_email": "..."} to send the check to another
+    """SMTP check: sends a real message through the same SMTP settings
+    (environment) real mail uses. Defaults to the signed-in admin's own
+    address; pass {"to_email": "..."} to send the check to another
     address instead (admin-only)."""
-    host = await _get_setting(db, "smtp_host") or os.environ.get("SMTP_HOST")
-    port = await _get_setting(db, "smtp_port") or os.environ.get("SMTP_PORT")
-    user = await _get_setting(db, "smtp_user") or os.environ.get("SMTP_USER")
-    password = await _get_setting(db, "smtp_password") or os.environ.get("SMTP_PASSWORD")
-    sender = await _get_setting(db, "smtp_from") or os.environ.get("SMTP_FROM") or user
-    use_tls = await _get_setting(db, "smtp_use_tls")
-    if use_tls is None:
-        use_tls = True
     to_addr = ((body.to_email if body else None) or "").strip() or admin.email
     if "@" not in to_addr or "." not in to_addr.rsplit("@", 1)[-1]:
         raise admin_error(
@@ -1730,27 +1728,22 @@ async def test_email_settings(
             "Enter a valid email address.",
             "Check the address and try again.",
         )
-    if not host:
+    if not mail.mail_configured():
         raise admin_error(
             422, "smtp_not_configured",
             "SMTP is not configured yet.",
-            "Fill in the SMTP host, port and credentials first.",
+            "Set the SMTP host, port and credentials in the environment first.",
         )
-    msg = EmailMessage()
-    msg["Subject"] = "Quick IMG Convert — SMTP check"
-    msg["From"] = sender or "Quick IMG Convert"
-    msg["To"] = to_addr
-    msg.set_content(
-        "This is a check message from the Quick IMG Convert admin panel.\n\n"
-        "If you received this email, SMTP is configured correctly."
-    )
     try:
-        with smtplib.SMTP(str(host), int(port or 587), timeout=15) as server:
-            if use_tls:
-                server.starttls()
-            if user and password:
-                server.login(str(user), str(password))
-            server.send_message(msg)
+        import asyncio
+
+        await asyncio.to_thread(
+            mail.send_mail_sync,
+            to_addr,
+            "Quick IMG Convert — SMTP check",
+            "This is a check message from the Quick IMG Convert admin panel.\n\n"
+            "If you received this email, SMTP is configured correctly.",
+        )
     except Exception as exc:  # pragma: no cover - needs a live SMTP server
         raise admin_error(
             502, "smtp_failed",

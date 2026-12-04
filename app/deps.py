@@ -53,17 +53,14 @@ class Settings:
     google_client_id: str = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID", ""))
     pkr_per_usd: float = field(default_factory=lambda: float(_env("PKR_PER_USD", "280")))
     approval_window_hours: int = field(default_factory=lambda: int(_env("APPROVAL_WINDOW_HOURS", "24")))
-    # Email verification is OFF in the code itself (user order
-    # 2026-11-26 — backend rewrite, no env var). There is no
-    # REQUIRE_EMAIL_VERIFICATION variable any more: a plain redeploy
-    # leaves verification off, and nothing has to be set on Render.
-    # Registration lands straight on the account, checkout never asks
-    # for verification, and change-email applies immediately. The
-    # verification code, OTP endpoints, email templates and the
-    # /verify-email page are NOT deleted — only gated behind this flag,
-    # so re-enabling is one line: set this back to True (or restore the
-    # env-var read).
-    require_email_verification: bool = False
+    # Email verification is ON in the code itself (owner order
+    # 2026-12-04 — real email OTP). There is no REQUIRE_EMAIL_VERIFICATION
+    # variable: verification is always on. Registration sends a
+    # verification link + a 6-digit OTP code by email; login blocks an
+    # unverified account (403 email_not_verified) until the code is
+    # verified; forgot-password sends an 8-digit code by email. SMTP
+    # (env vars) is the only mail transport.
+    require_email_verification: bool = True
 
     @property
     def is_https(self) -> bool:

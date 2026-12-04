@@ -122,6 +122,36 @@ def insert_email_token(db_path: str, user_id: str, kind: str, token: str,
     db_write(db_path, _fn)
 
 
+def mark_verified(db_path: str, email: str = "alice@example.com") -> None:
+    """Set email_verified_at directly (what a verified OTP would do)."""
+    from datetime import datetime, timezone
+
+    def _fn(s):
+        from app.models import User
+
+        user = s.query(User).filter_by(email=email).one()
+        user.email_verified_at = datetime.now(timezone.utc)
+
+    db_write(db_path, _fn)
+
+
+def seed_reset_otp(db_path: str, user_id: str, code: str = "12345678") -> None:
+    """Insert one active reset OTP row with a known code (the API never
+    reveals the code in cleartext any more)."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import EmailOtp
+    from app.passwords import hash_token
+
+    def _fn(s):
+        s.add(EmailOtp(
+            user_id=user_id, purpose="reset", code_hash=hash_token(code),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ))
+
+    db_write(db_path, _fn)
+
+
 # ---------------------------------------------------------------- register / login
 
 def test_register_login_me_logout(env_client):
@@ -251,17 +281,18 @@ def test_forgot_password_unknown_email(env_client):
 
 
 def test_forgot_password_returns_8_digit_code(env_client):
-    # TEMP flow: a known email gets an 8-digit code back in the
-    # response (the frontend displays it); no reset-link email token
-    # is created at all.
+    # Real email OTP (owner order 2026-12-04): a known email gets an
+    # 8-digit code EMAILED — the code is never returned in the response
+    # any more. No SMTP in this harness, so email_sent is False, but
+    # the code row is still stored.
     c = env_client
     assert register(c).status_code == 200
     r = post(c, "/v1/auth/forgot-password", {"email": "alice@example.com"})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["ok"] is True
-    code = body["code"]
-    assert len(code) == 8 and code.isdigit(), body
+    assert "code" not in body  # the code only exists in the email now
+    assert body["email_sent"] is False  # no SMTP configured in tests
 
     def _count(s):
         from app.models import EmailOtp, EmailToken
@@ -277,8 +308,10 @@ def test_forgot_password_returns_8_digit_code(env_client):
 def test_verify_reset_otp_flow_resets_password(env_client):
     c = env_client
     assert register(c).status_code == 200
-    code = post(c, "/v1/auth/forgot-password",
-                {"email": "alice@example.com"}).json()["code"]
+    user_id = c.get("/v1/me").json()["user"]["id"]
+    # The API never reveals the reset code; seed the row directly.
+    seed_reset_otp(c.db_path, user_id)
+    code = "12345678"
     r = post(c, "/v1/auth/verify-reset-otp",
              {"email": "alice@example.com", "code": code})
     assert r.status_code == 200, r.text
@@ -294,6 +327,8 @@ def test_verify_reset_otp_flow_resets_password(env_client):
     from app.main import create_app
 
     fresh = TestClient(create_app())
+    # Login is gated on verification now: verify the email first.
+    mark_verified(c.db_path)
     assert post(fresh, "/v1/auth/login",
                 {"email": "alice@example.com",
                  "password": "reset password 99"}).status_code == 200
@@ -304,8 +339,9 @@ def test_verify_reset_otp_wrong_and_expired(env_client):
 
     c = env_client
     assert register(c).status_code == 200
-    code = post(c, "/v1/auth/forgot-password",
-                {"email": "alice@example.com"}).json()["code"]
+    user_id = c.get("/v1/me").json()["user"]["id"]
+    seed_reset_otp(c.db_path, user_id)
+    code = "12345678"
     wrong = "00000000" if code != "00000000" else "11111111"
     r = post(c, "/v1/auth/verify-reset-otp",
              {"email": "alice@example.com", "code": wrong})
@@ -351,6 +387,7 @@ def test_reset_password_flow(env_client):
     from app.main import create_app
 
     fresh = TestClient(create_app())
+    mark_verified(c.db_path)  # login is gated on verification now
     assert post(fresh, "/v1/auth/login",
                 {"email": "alice@example.com", "password": "brand new password here"}).status_code == 200
     assert c.get("/v1/me").status_code == 401
@@ -367,24 +404,106 @@ def test_verify_email_flow(env_client):
 
 
 def test_resend_verification_no_cooldown_while_off(env_client):
-    # Verification is OFF in the code (user order 2026-11-26): the
-    # endpoint returns success immediately without sending anything,
-    # and the 60-second cooldown behind the flag is not applied —
-    # a second immediate resend also returns 200. The cooldown code
-    # stays in place for the re-enable.
+    # Email verification is ON (owner order 2026-12-04): the endpoint
+    # sends a fresh verification link email and the 60-second cooldown
+    # applies — registration just created a token, so the first resend
+    # needs the window to pass; after it, a resend works, and the next
+    # immediate one is 429 again.
+    from datetime import datetime, timedelta, timezone
+
     c = env_client
     assert register(c).status_code == 200
     r = post(c, "/v1/auth/resend-verification")
-    assert r.status_code == 200, r.text
+    assert r.status_code == 429, r.text
+    assert r.json()["error"]["code"] == "resend_cooldown"
+
+    def _age(s):
+        from app.models import EmailToken
+
+        row = (s.query(EmailToken).filter_by(kind="verify")
+               .order_by(EmailToken.created_at.desc()).first())
+        row.created_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+    db_write(c.db_path, _age)
+
     r2 = post(c, "/v1/auth/resend-verification")
     assert r2.status_code == 200, r2.text
+    r3 = post(c, "/v1/auth/resend-verification")
+    assert r3.status_code == 429, r3.text
 
     def _count(s):
         from app.models import EmailToken
         return s.query(EmailToken).filter_by(kind="verify").count()
     out = []
     db_write(c.db_path, lambda s: out.append(_count(s)))
-    assert out[0] == 0  # no verification token was created
+    # Registration sent one link; the resend sent one more.
+    assert out[0] == 2
+
+
+def test_login_blocked_until_email_verified(env_client):
+    # Option A (owner-confirmed): an unverified account cannot sign
+    # in, even with the right password. Login returns 403
+    # email_not_verified and issues a fresh 6-digit OTP row.
+    c = env_client
+    assert register(c).status_code == 200
+    from app.main import create_app
+
+    fresh = TestClient(create_app())
+    r = post(fresh, "/v1/auth/login",
+             {"email": "alice@example.com", "password": VALID_PASSWORD})
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "email_not_verified"
+    assert "qic_session" not in r.cookies  # no session was created
+
+    def _count(s):
+        from app.models import EmailOtp
+        return s.query(EmailOtp).filter_by(purpose="verify").count()
+    out = []
+    db_write(c.db_path, lambda s: out.append(_count(s)))
+    # Registration issued one code; the blocked login issued a fresh one.
+    assert out[0] == 2
+    # Once verified, the same login works.
+    mark_verified(c.db_path)
+    r2 = post(fresh, "/v1/auth/login",
+              {"email": "alice@example.com", "password": VALID_PASSWORD})
+    assert r2.status_code == 200, r2.text
+    assert "qic_session" in r2.cookies
+
+
+def test_verify_otp_signs_in_after_login_block(env_client):
+    # The full gate flow on a fresh client: register, sign out, login
+    # is blocked, verify the OTP, and the verify step itself signs the
+    # user in (session cookie set, /v1/me works).
+    c = env_client
+    assert register(c).status_code == 200
+    user_id = c.get("/v1/me").json()["user"]["id"]
+    from app.main import create_app
+
+    fresh = TestClient(create_app())
+    r = post(fresh, "/v1/auth/login",
+             {"email": "alice@example.com", "password": VALID_PASSWORD})
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "email_not_verified"
+    # The blocked login issued a fresh code; seed the known one last
+    # so it is the active row (the API never reveals codes in cleartext).
+    from datetime import datetime, timedelta, timezone
+
+    def _seed(s):
+        from app.models import EmailOtp
+        from app.passwords import hash_token
+
+        s.add(EmailOtp(
+            user_id=user_id, code_hash=hash_token("123456"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ))
+    db_write(c.db_path, _seed)
+    r2 = post(fresh, "/v1/auth/verify-otp",
+              {"email": "alice@example.com", "code": "123456"})
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["ok"] is True
+    assert r2.json()["user"]["email"] == "alice@example.com"
+    assert "qic_session" in r2.cookies
+    assert fresh.get("/v1/me").status_code == 200
+    assert fresh.get("/v1/me").json()["user"]["email_verified"] is True
 
 
 def test_change_password_revokes_other_sessions(env_client):
@@ -393,6 +512,7 @@ def test_change_password_revokes_other_sessions(env_client):
     from app.main import create_app
 
     other = TestClient(create_app())
+    mark_verified(c.db_path)  # login is gated on verification now
     assert post(other, "/v1/auth/login",
                 {"email": "alice@example.com", "password": VALID_PASSWORD}).status_code == 200
     r = post(c, "/v1/auth/change-password", {
@@ -433,6 +553,7 @@ def test_sessions_list_and_revoke(env_client):
     from app.main import create_app
 
     other = TestClient(create_app())
+    mark_verified(c.db_path)  # login is gated on verification now
     assert post(other, "/v1/auth/login",
                 {"email": "alice@example.com", "password": VALID_PASSWORD}).status_code == 200
     assert len(c.get("/v1/auth/sessions").json()["sessions"]) == 2

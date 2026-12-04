@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import mail, passwords
+from . import email_html, mail, passwords
 from .deps import (
     ensure_aware,
     SESSION_BROWSER_HOURS,
@@ -81,8 +81,12 @@ async def get_template(db: AsyncSession, key: str) -> tuple[str, str] | None:
 
 async def send_template_email(
     db: AsyncSession, key: str, to_email: str, fallback_subject: str,
-    fallback_body: str, **values: object,
+    fallback_body: str, html_body: str | None = None, **values: object,
 ) -> bool:
+    """Send one templated email. The plain-text body comes from the
+    ``email_templates`` DB row (admin-editable) or the fallback; when
+    ``html_body`` is given it is sent as the HTML alternative alongside
+    the plain-text version."""
     tpl = await get_template(db, key)
     if tpl is not None:
         subject, body = mail.render_template(tpl[0], tpl[1], **values)
@@ -90,7 +94,7 @@ async def send_template_email(
         subject, body = mail.render_template(fallback_subject, fallback_body, **values)
     site_url = get_settings().site_url.rstrip("/")
     body = body.replace("{site_url}", site_url)
-    return await mail.send_mail(to_email, subject, body)
+    return await mail.send_mail(to_email, subject, body, html_body=html_body)
 
 
 async def add_notification(
@@ -272,18 +276,24 @@ async def _issue_otp(db: AsyncSession, user: User) -> tuple[str, bool]:
         "Your verification code — Quick IMG Convert",
         "Hi {name},\n\nYour verification code is: {code}\n\n"
         "It expires in 10 minutes. If you did not ask for this, ignore this email.",
+        html_body=email_html.render_otp_email_html(
+            title="Verify your email", heading="Verify your email",
+            intro="Use the code below to verify your email address.",
+            code=code, site_url=get_settings().site_url,
+        ),
         name=user.display_name or "there", code=code,
     )
     return code, sent
 
 
-async def _issue_reset_otp(db: AsyncSession, user: User) -> str:
-    """TEMP (owner order 2026-11-27): mint an 8-digit password-reset
-    code and store only its SHA-256 hash (purpose "reset"). Issuing a
-    new code invalidates any earlier unused reset code for the user.
-    The code is returned to the caller so the frontend can display it
-    at the top of the OTP step; the owner replaces this with real
-    email OTP at the end (email verification). No email is sent."""
+async def _issue_reset_otp(db: AsyncSession, user: User) -> tuple[str, bool]:
+    """Mint an 8-digit password-reset code (purpose "reset"), store
+    only its SHA-256 hash, and email it to the user (designed HTML +
+    plain-text fallback). Issuing a new code invalidates any earlier
+    unused reset code for the user. The code is NEVER returned to the
+    caller — the only way to get it is the email. Returns (code, sent);
+    sending is best-effort (mail.send_mail returns False without SMTP)
+    and never raises."""
     old = await db.execute(
         select(EmailOtp).where(
             EmailOtp.user_id == user.id,
@@ -301,7 +311,19 @@ async def _issue_reset_otp(db: AsyncSession, user: User) -> str:
         expires_at=_now() + timedelta(minutes=RESET_OTP_TTL_MINUTES),
     ))
     await db.commit()
-    return code
+    sent = await send_template_email(
+        db, "reset_otp", user.email,
+        "Your password reset code — Quick IMG Convert",
+        "Hi {name},\n\nYour password reset code is: {code}\n\n"
+        "It expires in 10 minutes. If you did not ask for this, ignore this email.",
+        html_body=email_html.render_otp_email_html(
+            title="Reset your password", heading="Reset your password",
+            intro="Use the code below to reset your password.",
+            code=code, site_url=get_settings().site_url,
+        ),
+        name=user.display_name or "there", code=code,
+    )
+    return code, sent
 
 
 def _device_browser(user_agent: str) -> tuple[str, str]:
@@ -450,10 +472,11 @@ async def register(
         "Your account is ready. You get 25 free conversions every day.",
         href="/account",
     )
-    # Email verification is OFF in the code (user order 2026-11-26):
-    # the verification link email and the OTP code are skipped
-    # entirely, so registration lands straight on the account. The
-    # verification endpoints stay live for when the flag is turned back on.
+    # Email verification is ON in the code (owner order 2026-12-04):
+    # the verification link email and the 6-digit OTP code are sent, so
+    # the frontend shows the OTP screen after registration; the account
+    # is usable once the code is verified (and login blocks unverified
+    # accounts until then).
     otp_sent = False
     if get_settings().require_email_verification:
         await _send_verification(db, user)
@@ -511,6 +534,16 @@ async def login(
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
     await record_auth_attempt(db, "login", email, ip, True)
+    # Email verification is ON (owner order 2026-12-04, option A): an
+    # unverified account cannot sign in. The password was correct, so
+    # no session is created — instead a fresh 6-digit code is emailed
+    # and the frontend shows the OTP screen for this email; after
+    # POST /v1/auth/verify-otp succeeds the user is signed in.
+    if get_settings().require_email_verification and user.email_verified_at is None:
+        await _issue_otp(db, user)
+        raise api_error(403, "email_not_verified",
+                        "Please verify your email first. We sent a 6-digit code to your email.",
+                        "Enter the 6-digit code from your email.")
     if passwords.needs_rehash(user.password_hash):
         user.password_hash = passwords.hash_password(body.password)
     user.last_login_at = _now()
@@ -625,14 +658,12 @@ async def google_signin(
 async def forgot_password(
     body: ForgotBody, request: Request, db: AsyncSession = Depends(get_db),
 ):
-    """TEMPORARY forgot-password flow (owner order 2026-11-27): the
-    8-digit reset code is RETURNED in the response so the frontend can
-    display it at the top of the OTP step. No reset-link email is sent
-    in this flow, and there is no 60-second resend cooldown (nothing is
-    emailed — the per-IP / per-email hourly rate limits still apply).
-    Unknown / deleted / Google-only emails get 400 ``account_not_found``
-    so the frontend knows not to advance; banned accounts get 403.
-    The owner replaces this with real email OTP at the end."""
+    """Forgot password (owner order 2026-12-04 — real email OTP): the
+    8-digit reset code is emailed to the user (designed HTML + plain
+    text) and is NEVER returned in the response. Unknown / deleted /
+    Google-only emails get 400 ``account_not_found`` so the frontend
+    knows not to advance; banned accounts get 403. Per-email hourly
+    rate limits still apply."""
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
     ip = client_ip(request)
@@ -649,11 +680,11 @@ async def forgot_password(
         raise api_error(403, "account_banned",
                         f"Your account is banned. {user.ban_reason or ''}".strip(),
                         "Contact support if you think this is a mistake.")
-    code = await _issue_reset_otp(db, user)
+    _code, sent = await _issue_reset_otp(db, user)
     return {
         "ok": True,
-        "code": code,
-        "message": "Your 8-digit reset code is shown on the next screen. It expires in 10 minutes.",
+        "email_sent": sent,
+        "message": "We sent an 8-digit code to your email. It expires in 10 minutes.",
     }
 
 
@@ -735,12 +766,8 @@ async def resend_verification(
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
     rate_limit_or_429(f"resend:{user.id}", 3, 3600, "verification email")
-    # Email verification is OFF in the code (user order 2026-11-26):
-    # no verification email is sent anywhere on the site. The endpoint
-    # stays live and returns the usual success shape so no caller hits
-    # a dead end; it comes back when the flag is turned back on.
-    if not get_settings().require_email_verification:
-        return {"message": "Verification email sent."}
+    # Email verification is ON (owner order 2026-12-04): a fresh
+    # verification link email is sent (60-second cooldown below).
     recent = await db.execute(
         select(EmailToken).where(
             EmailToken.user_id == user.id,
@@ -759,6 +786,7 @@ async def resend_verification(
 class VerifyOtpBody(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     code: str = Field(min_length=1, max_length=10)
+    remember_me: bool = False
 
 
 class VerifyResetOtpBody(BaseModel):
@@ -772,11 +800,15 @@ class ResendOtpBody(BaseModel):
 
 @router.post("/verify-otp")
 async def verify_otp(
-    body: VerifyOtpBody, request: Request, db: AsyncSession = Depends(get_db),
+    body: VerifyOtpBody, request: Request, response: Response,
+    db: AsyncSession = Depends(get_db),
 ):
     """Verify the 6-digit email code. On success the email is marked
-    verified (same as the verification link). Wrong / expired / exhausted
-    codes return a clear 400, never a 500."""
+    verified (same as the verification link) AND the user is signed in:
+    a session is created, the ``qic_session`` cookie is set (honouring
+    ``remember_me``), and the user is returned — this is the step that
+    lets a login blocked by ``email_not_verified`` through. Wrong /
+    expired / exhausted codes return a clear 400, never a 500."""
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
     rate_limit_or_429(ip_key(request, "verify-otp"), 10, 900, "verification code")
@@ -821,16 +853,20 @@ async def verify_otp(
     record.used_at = _now()
     user.email_verified_at = _now()
     await db.commit()
-    return {"ok": True, "message": "Your email is verified."}
+    token, _sess = await create_session(db, user, request, body.remember_me)
+    set_session_cookie(response, token, body.remember_me)
+    _adopt_device_uploads(request, user)
+    return {"ok": True, "message": "Your email is verified.",
+            "user": _public_user(user)}
 
 
 @router.post("/verify-reset-otp")
 async def verify_reset_otp(
     body: VerifyResetOtpBody, request: Request, db: AsyncSession = Depends(get_db),
 ):
-    """TEMP (owner order 2026-11-27): verify the 8-digit reset code
-    issued by POST /v1/auth/forgot-password. On success the code is
-    consumed and a 60-minute reset token is issued for POST
+    """Verify the 8-digit reset code issued by POST
+    /v1/auth/forgot-password (sent to the user by email). On success
+    the code is consumed and a 60-minute reset token is issued for POST
     /v1/auth/reset-password. Error shapes mirror verify-otp
     (invalid_code / expired_code / too_many_attempts)."""
     session, _ = await get_session_and_user(request, db)
@@ -849,7 +885,7 @@ async def verify_reset_otp(
                         "Contact support if you think this is a mistake.")
     if len(code) != 8 or not code.isdigit():
         raise api_error(400, "invalid_code",
-                        "Enter the 8-digit code shown on the reset screen.",
+                        "Enter the 8-digit code we sent to your email.",
                         "Enter all 8 digits.")
     record = await _active_otp(db, user, purpose="reset")
     if record is None:
@@ -915,11 +951,9 @@ async def resend_otp(
                       "hint": "Wait a minute and try again."},
             "retry_after": wait,
         })
-    # Email verification is OFF in the code (user order 2026-11-26):
-    # no OTP code is issued anywhere on the site. Same success shape,
-    # no code — the OTP screen is unreachable while the flag is off.
-    if not get_settings().require_email_verification:
-        return {"ok": True, "message": "A new verification code was sent."}
+    # Email verification is ON (owner order 2026-12-04): a fresh code
+    # is emailed (60-second cooldown above); the success shape is the
+    # same whether or not mail was delivered.
     await _issue_otp(db, user)
     return {"ok": True, "message": "A new verification code was sent."}
 
@@ -974,14 +1008,10 @@ async def change_email(
         raise api_error(409, "email_taken",
                         "An account with this email already exists.",
                         "Choose a different email address.")
-    # Email verification is OFF in the code (user order 2026-11-26):
-    # the new email is applied immediately — no verification link is
-    # sent and no token is created. The link flow below is the
-    # behaviour when the flag is turned back on.
-    if not get_settings().require_email_verification:
-        user.email = new_email
-        await db.commit()
-        return {"message": "Your email has been changed."}
+    # Email verification is ON in the code (owner order 2026-12-04):
+    # the new email is verified first — a link is sent to it and the
+    # address only swaps when the link is clicked (POST
+    # /v1/auth/verify-email with kind "change_email").
     token = await create_email_token(db, user, "change_email", 24 * 60, new_email=new_email)
     await send_template_email(
         db, "verify_email", new_email,

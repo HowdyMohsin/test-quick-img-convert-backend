@@ -133,6 +133,8 @@ EMAIL_TEMPLATES = [
      "Hi {name},\n\nYour verification code is: {code}\n\nIt expires in 10 minutes. If you did not ask for this code, ignore this email."),
     ("reset_password", "Reset your password — Quick IMG Convert",
      "Hi {name},\n\nReset your password by opening this link:\n{link}\n\nThe link works for 60 minutes."),
+    ("reset_otp", "Your password reset code — Quick IMG Convert",
+     "Hi {name},\n\nYour password reset code is: {code}\n\nIt expires in 10 minutes. If you did not ask for this code, ignore this email."),
     ("password_changed", "Your password was changed — Quick IMG Convert",
      "Hi {name},\n\nYour password was changed. All other devices were signed out.\n\nIf this was not you, contact support right away."),
     ("email_change_notice", "Your email address was changed — Quick IMG Convert",

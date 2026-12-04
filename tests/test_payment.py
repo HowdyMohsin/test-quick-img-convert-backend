@@ -213,11 +213,17 @@ def test_checkout_usdt_is_one_to_one_with_warning(client):
 
 
 def test_checkout_allowed_without_verified_email(client):
-    # Email verification is OFF in the code (user order 2026-11-26):
-    # the verified-email checkout gate is open — an unverified user
-    # checks out like everyone else. (The gate code stays in place for
-    # a later re-enable.)
+    # Email verification is ON in the code (owner order 2026-12-04):
+    # the verified-email checkout gate is closed — an unverified user
+    # is blocked with 403 email_not_verified, while a verified user
+    # checks out like everyone else. (The gate code in
+    # routers_payments._require_verified was already wired to the flag.)
     CURRENT_USER["id"] = "user-2"
+    r = client.post("/v1/payments/checkout", json={
+        "plan": "basic", "interval": "monthly", "provider": "manual_jazzcash"})
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "email_not_verified"
+    CURRENT_USER["id"] = "user-1"
     r = client.post("/v1/payments/checkout", json={
         "plan": "basic", "interval": "monthly", "provider": "manual_jazzcash"})
     assert r.status_code == 200, r.text

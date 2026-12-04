@@ -159,12 +159,30 @@ def test_guest_upload_converts_after_register(client):
     assert r.json().get("id") or r.json().get("job_id"), r.text
 
 
+def _mark_verified(email):
+    """Set email_verified_at directly (what a verified OTP would do) —
+    login is gated on verification, so the adoption test's account
+    must be verified before it can sign in."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session as SyncSession
+
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    with SyncSession(engine) as session:
+        from app.models import User
+
+        user = session.query(User).filter_by(email=email).one()
+        user.email_verified_at = datetime.now(timezone.utc)
+        session.commit()
+    engine.dispose()
+
+
 def test_guest_upload_converts_after_login(client):
     # Same flow, but the account already exists: sign out (fresh device),
     # upload as guest, sign in, convert.
     client.cookies.clear()
     upload_id = _guest_upload(client)
     token = _csrf(client)
+    _mark_verified("adopt-test-20261126@example.com")
     r = client.post(
         "/v1/auth/login",
         json={
