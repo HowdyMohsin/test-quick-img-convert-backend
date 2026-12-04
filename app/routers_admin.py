@@ -107,6 +107,7 @@ def _uuid_default() -> str:
 _imported = _try_models(
     "User", "Session", "Subscription", "PaymentRequest", "Job", "Event",
     "PairHealth", "AdEvent", "AdRevenue", "SiteSetting", "EmailTemplate",
+    "EmailTemplateVersion",
     "Plan", "AuditLog",
 )
 
@@ -124,6 +125,7 @@ if _imported is not None:
     AdRevenue = _imported["AdRevenue"]
     SiteSetting = _imported["SiteSetting"]
     EmailTemplate = _imported["EmailTemplate"]
+    EmailTemplateVersion = _imported["EmailTemplateVersion"]
     Plan = _imported["Plan"]
     AuditLog = _imported["AuditLog"]
     Base = _Base  # no fallback tables to create
@@ -271,6 +273,16 @@ else:  # pragma: no cover - core models not present yet
         key: Mapped[str] = mapped_column(String(128), primary_key=True)
         subject: Mapped[str] = mapped_column(String(255), nullable=False, default="")
         body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    class EmailTemplateVersion(Base):
+        __tablename__ = "email_template_versions"
+        id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+        template_key: Mapped[str] = mapped_column(String(128), nullable=False)
+        subject: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+        body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+        version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+        action: Mapped[str] = mapped_column(String(20), nullable=False, default="updated")
+        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     class Plan(Base):
         __tablename__ = "plans"
@@ -1692,6 +1704,36 @@ def _validate_template_placeholders(body: str, key: str) -> None:
         )
 
 
+async def _next_template_version(db, key: str) -> int:
+    """Next per-key version number for a template version row."""
+    current = (await db.execute(
+        select(func.max(EmailTemplateVersion.version)).where(
+            EmailTemplateVersion.template_key == key))).scalar()
+    return (current or 0) + 1
+
+
+async def _save_template_version(db, key: str, subject: str, body: str,
+                                 action: str) -> int:
+    """Append the given template content as a version row. Returns its
+    per-key version number. Rows are append-only, never modified."""
+    version = await _next_template_version(db, key)
+    db.add(EmailTemplateVersion(
+        template_key=key, subject=subject, body=body,
+        version=version, action=action))
+    return version
+
+
+def _version_dict(row) -> dict:
+    return {
+        "id": row.id,
+        "version": row.version,
+        "action": row.action,
+        "subject": row.subject,
+        "body": row.body,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
 @router.get("/settings/email")
 async def get_email_settings(
     db: AsyncSession = Depends(get_db),
@@ -1803,6 +1845,16 @@ async def patch_email_settings(
                     body=(item or {}).get("body", ""),
                 ))
             else:
+                # The old content is saved as a version BEFORE it is
+                # overwritten, so it can be recovered from the Settings
+                # Email tab. No version when nothing actually changed.
+                new_subject = (item or {}).get("subject", row.subject) \
+                    if "subject" in (item or {}) else row.subject
+                new_body = (item or {}).get("body", row.body) \
+                    if "body" in (item or {}) else row.body
+                if new_subject != row.subject or new_body != row.body:
+                    await _save_template_version(
+                        db, key, row.subject, row.body, "updated")
                 if "subject" in (item or {}):
                     row.subject = item["subject"]
                 if "body" in (item or {}):
@@ -1874,6 +1926,100 @@ async def test_email_settings(
             "or the Resend API key.",
         )
     return {"sent": True, "to": to_addr, "via": via}
+
+
+@router.delete("/settings/email-templates/{key}")
+async def delete_email_template(
+    key: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin=Depends(require_admin("settings", "write")),
+    _csrf: bool = Depends(require_csrf),
+):
+    """Delete one email template. Its current content is saved as a
+    version (action "deleted") FIRST, so it can be restored from the
+    Settings Email tab. The delete is written to the audit log."""
+    row = await db.get(EmailTemplate, key)
+    if row is None:
+        raise admin_error(
+            404, "template_not_found",
+            f"No email template '{key}'.",
+            "Choose an existing template.")
+    await _save_template_version(db, key, row.subject, row.body, "deleted")
+    await db.delete(row)
+    await audit_log_write(
+        db, admin.email, "settings.email_template.delete", key,
+        {"subject": row.subject, "body": row.body},
+        {"deleted": True},
+        _client_ip(request),
+    )
+    await db.commit()
+    return {"deleted": True, "key": key}
+
+
+@router.get("/settings/email-templates/{key}/versions")
+async def list_email_template_versions(
+    key: str,
+    db: AsyncSession = Depends(get_db),
+    admin=Depends(require_admin("settings", "read")),
+):
+    """Saved versions of one template, newest first."""
+    rows = (await db.execute(
+        select(EmailTemplateVersion)
+        .where(EmailTemplateVersion.template_key == key)
+        .order_by(EmailTemplateVersion.version.desc())
+    )).scalars().all()
+    if not rows:
+        raise admin_error(
+            404, "template_versions_not_found",
+            f"No saved versions for template '{key}'.",
+            "Edit or delete the template first — its previous version "
+            "is saved then.")
+    return {"key": key, "versions": [_version_dict(r) for r in rows]}
+
+
+@router.post("/settings/email-templates/{key}/versions/{version_id}/restore")
+async def restore_email_template_version(
+    key: str,
+    version_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin=Depends(require_admin("settings", "write")),
+    _csrf: bool = Depends(require_csrf),
+):
+    """Restore a saved version to the live template (creating the live
+    row if the template was deleted). The CURRENT live content, if it
+    exists and differs, is saved as a version ("updated") first, so
+    the restore itself never loses anything."""
+    version_row = await db.get(EmailTemplateVersion, version_id)
+    if version_row is None or version_row.template_key != key:
+        raise admin_error(
+            404, "template_version_not_found",
+            f"No saved version {version_id} for template '{key}'.",
+            "List the template's versions first.")
+    live = await db.get(EmailTemplate, key)
+    before = None
+    if live is not None:
+        before = {"subject": live.subject, "body": live.body}
+        if live.subject != version_row.subject or live.body != version_row.body:
+            await _save_template_version(
+                db, key, live.subject, live.body, "updated")
+        live.subject = version_row.subject
+        live.body = version_row.body
+        db.add(live)
+    else:
+        db.add(EmailTemplate(
+            key=key, subject=version_row.subject, body=version_row.body))
+    await audit_log_write(
+        db, admin.email, "settings.email_template.restore", key,
+        before,
+        {"subject": version_row.subject, "body": version_row.body,
+         "restored_version": version_row.version},
+        _client_ip(request),
+    )
+    await db.commit()
+    return {"key": key, "subject": version_row.subject,
+            "body": version_row.body}
 
 
 @router.get("/settings/limits")

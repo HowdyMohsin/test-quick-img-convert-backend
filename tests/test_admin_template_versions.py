@@ -1,0 +1,140 @@
+"""Admin email-template versions: update/delete save the old content,
+restore brings it back."""
+
+from conftest import csrf_headers, login_super
+
+
+def _save_template(client, headers, key, subject, body):
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"templates": [{"key": key, "subject": subject, "body": body}]},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp
+
+
+def _live_templates(client):
+    resp = client.get("/admin/settings/email")
+    assert resp.status_code == 200, resp.text
+    return {t["key"]: t for t in resp.json()["templates"]}
+
+
+def _versions(client, key):
+    resp = client.get(f"/admin/settings/email-templates/{key}/versions")
+    return resp
+
+
+def test_update_saves_version_and_not_when_unchanged(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    _save_template(client, headers, "welcome", "Welcome v1", "Hello v1.")
+    _save_template(client, headers, "welcome", "Welcome v2", "Hello v2.")
+    resp = _versions(client, "welcome")
+    assert resp.status_code == 200, resp.text
+    versions = resp.json()["versions"]
+    assert len(versions) == 1
+    assert versions[0]["version"] == 1
+    assert versions[0]["action"] == "updated"
+    assert versions[0]["subject"] == "Welcome v1"
+    assert versions[0]["body"] == "Hello v1."
+    assert versions[0]["created_at"]
+    # The live row holds the new content.
+    assert _live_templates(client)["welcome"]["subject"] == "Welcome v2"
+    # Saving the identical content again versions nothing.
+    _save_template(client, headers, "welcome", "Welcome v2", "Hello v2.")
+    assert len(_versions(client, "welcome").json()["versions"]) == 1
+    # A second real change appends version 2 with the v2 content.
+    _save_template(client, headers, "welcome", "Welcome v3", "Hello v3.")
+    versions = _versions(client, "welcome").json()["versions"]
+    assert len(versions) == 2
+    assert [v["version"] for v in versions] == [2, 1]  # newest first
+    assert versions[0]["subject"] == "Welcome v2"
+    assert versions[1]["subject"] == "Welcome v1"
+
+
+def test_delete_saves_version_removes_live_row_and_audits(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    _save_template(client, headers, "welcome", "Welcome v1", "Hello v1.")
+    resp = client.delete("/admin/settings/email-templates/welcome",
+                         headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted": True, "key": "welcome"}
+    assert "welcome" not in _live_templates(client)
+    versions = _versions(client, "welcome").json()["versions"]
+    assert len(versions) == 1
+    assert versions[0]["version"] == 1
+    assert versions[0]["action"] == "deleted"
+    assert versions[0]["subject"] == "Welcome v1"
+    assert versions[0]["body"] == "Hello v1."
+    # The delete is in the audit log.
+    resp = client.get("/admin/audit?action=email_template")
+    assert resp.status_code == 200, resp.text
+    entries = resp.json()["items"]
+    assert any(e["action"] == "settings.email_template.delete"
+               and e["target"] == "welcome" for e in entries)
+
+
+def test_restore_brings_back_old_content_and_versions_current(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    _save_template(client, headers, "welcome", "Welcome v1", "Hello v1.")
+    _save_template(client, headers, "welcome", "Welcome v2", "Hello v2.")
+    version_id = _versions(client, "welcome").json()["versions"][0]["id"]
+    resp = client.post(
+        f"/admin/settings/email-templates/welcome/versions/{version_id}/restore",
+        headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"key": "welcome", "subject": "Welcome v1",
+                           "body": "Hello v1."}
+    assert _live_templates(client)["welcome"]["subject"] == "Welcome v1"
+    # Restoring versioned the v2 live content first (as "updated").
+    versions = _versions(client, "welcome").json()["versions"]
+    assert [v["version"] for v in versions] == [2, 1]
+    assert versions[0]["action"] == "updated"
+    assert versions[0]["subject"] == "Welcome v2"
+    assert versions[1]["subject"] == "Welcome v1"
+
+
+def test_restore_recreates_deleted_template(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    _save_template(client, headers, "welcome", "Welcome v1", "Hello v1.")
+    client.delete("/admin/settings/email-templates/welcome", headers=headers)
+    assert "welcome" not in _live_templates(client)
+    version_id = _versions(client, "welcome").json()["versions"][0]["id"]
+    resp = client.post(
+        f"/admin/settings/email-templates/welcome/versions/{version_id}/restore",
+        headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert _live_templates(client)["welcome"]["subject"] == "Welcome v1"
+    # No live row existed, so nothing extra was versioned.
+    assert len(_versions(client, "welcome").json()["versions"]) == 1
+
+
+def test_missing_key_and_version_return_404(client):
+    login_super(client)
+    headers = csrf_headers(client)
+    resp = client.delete("/admin/settings/email-templates/nope",
+                         headers=headers)
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "template_not_found"
+    resp = _versions(client, "nope")
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "template_versions_not_found"
+    _save_template(client, headers, "welcome", "Welcome v1", "Hello v1.")
+    resp = client.post(
+        "/admin/settings/email-templates/welcome/versions/999999/restore",
+        headers=headers)
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "template_version_not_found"
+    # A version that belongs to another key is also a 404 for this key.
+    _save_template(client, headers, "welcome", "Welcome v2", "Hello v2.")
+    version_id = _versions(client, "welcome").json()["versions"][0]["id"]
+    resp = client.post(
+        "/admin/settings/email-templates/past_due/versions/"
+        f"{version_id}/restore",
+        headers=headers)
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "template_version_not_found"

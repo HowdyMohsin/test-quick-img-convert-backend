@@ -466,6 +466,29 @@ class EmailTemplate(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class EmailTemplateVersion(Base):
+    """One saved copy of an email template's previous content.
+
+    Written BEFORE a template is overwritten (action "updated") or
+    deleted (action "deleted"), so the old version can be recovered
+    from the Settings Email tab. ``version`` is a per-key sequence
+    starting at 1; rows are append-only, never modified.
+    """
+    __tablename__ = "email_template_versions"
+    __table_args__ = (
+        Index("ix_email_template_versions_key_version",
+              "template_key", "version"),
+    )
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    template_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
 class SiteSetting(Base):
     __tablename__ = "site_settings"
 
