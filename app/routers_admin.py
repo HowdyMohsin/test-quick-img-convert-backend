@@ -75,6 +75,7 @@ from app.auth import (
     OTP_LENGTH_MIN,
     otp_reset_length,
     otp_verification_length,
+    send_template_email,
 )
 from app.deps import DEFAULT_SITE_URL
 from app.pipeline import PLAN_LIMITS
@@ -1898,7 +1899,10 @@ async def test_email_settings(
     settings real mail uses (the ACTIVE provider only). Defaults to the
     signed-in admin's own address; pass {"to_email": "..."} to send the
     check to another address instead (admin-only). The response reports
-    which transport was used."""
+    which transport was used. The message goes out through the saved
+    test_email template, so the check shows the designed template; when
+    no test_email template is saved the plain check message below is
+    sent instead, so a check mail never goes out empty."""
     to_addr = ((body.to_email if body else None) or "").strip() or admin.email
     if "@" not in to_addr or "." not in to_addr.rsplit("@", 1)[-1]:
         raise admin_error(
@@ -1914,21 +1918,17 @@ async def test_email_settings(
             "Email is not configured yet.",
             "Add SMTP details or a Resend API key in the admin panel first.",
         )
-    try:
-        import asyncio
-
-        await asyncio.to_thread(
-            mail.send_mail_sync,
-            to_addr,
-            "Quick IMG Convert — email check",
-            "This is a check message from the Quick IMG Convert admin panel.\n\n"
-            "If you received this email, email is configured correctly.",
-            email_settings=email_settings,
-        )
-    except Exception as exc:  # pragma: no cover - needs a live mail server
+    sent = await send_template_email(
+        db, "test_email", to_addr,
+        "Quick IMG Convert — email check",
+        "This is a check message from the Quick IMG Convert admin panel.\n\n"
+        "If you received this email, email is configured correctly.",
+        name=getattr(admin, "display_name", None) or "Test User",
+    )
+    if not sent:
         raise admin_error(
             502, "email_failed",
-            f"Could not send the check email: {exc}",
+            "Could not send the check email.",
             "Check the SMTP host, port, credentials and firewall rules, "
             "or the Resend API key.",
         )
