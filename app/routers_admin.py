@@ -1700,14 +1700,21 @@ async def patch_email_settings(
     return await get_email_settings(db=db, admin=admin)
 
 
+class TestEmailBody(BaseModel):
+    to_email: Optional[str] = None
+
+
 @router.post("/settings/email/test")
 async def test_email_settings(
     request: Request,
     db: AsyncSession = Depends(get_db),
     admin=Depends(require_admin("settings", "write")),
     _csrf: bool = Depends(require_csrf),
+    body: Optional[TestEmailBody] = None,
 ):
-    """SMTP check: sends a real message to the signed-in admin's own address."""
+    """SMTP check: sends a real message. Defaults to the signed-in admin's
+    own address; pass {"to_email": "..."} to send the check to another
+    address instead (admin-only)."""
     host = await _get_setting(db, "smtp_host") or os.environ.get("SMTP_HOST")
     port = await _get_setting(db, "smtp_port") or os.environ.get("SMTP_PORT")
     user = await _get_setting(db, "smtp_user") or os.environ.get("SMTP_USER")
@@ -1716,6 +1723,13 @@ async def test_email_settings(
     use_tls = await _get_setting(db, "smtp_use_tls")
     if use_tls is None:
         use_tls = True
+    to_addr = ((body.to_email if body else None) or "").strip() or admin.email
+    if "@" not in to_addr or "." not in to_addr.rsplit("@", 1)[-1]:
+        raise admin_error(
+            422, "invalid_email",
+            "Enter a valid email address.",
+            "Check the address and try again.",
+        )
     if not host:
         raise admin_error(
             422, "smtp_not_configured",
@@ -1725,7 +1739,7 @@ async def test_email_settings(
     msg = EmailMessage()
     msg["Subject"] = "Quick IMG Convert — SMTP check"
     msg["From"] = sender or "Quick IMG Convert"
-    msg["To"] = admin.email
+    msg["To"] = to_addr
     msg.set_content(
         "This is a check message from the Quick IMG Convert admin panel.\n\n"
         "If you received this email, SMTP is configured correctly."
@@ -1743,7 +1757,7 @@ async def test_email_settings(
             f"Could not send the check email: {exc}",
             "Check the SMTP host, port, credentials and firewall rules.",
         )
-    return {"sent": True, "to": admin.email}
+    return {"sent": True, "to": to_addr}
 
 
 @router.get("/settings/limits")
