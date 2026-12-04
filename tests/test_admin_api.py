@@ -338,7 +338,7 @@ def test_settings_aggregate_endpoint(client):
     assert resp.status_code == 422
 
 
-def test_settings_email_placeholders_and_smtp_check_shape(client):
+def test_settings_email_placeholders_and_email_check_shape(client):
     login_super(client)
     headers = csrf_headers(client)
     resp = client.get("/admin/settings/email")
@@ -363,11 +363,11 @@ def test_settings_email_placeholders_and_smtp_check_shape(client):
     )
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "invalid_placeholder"
-    # SMTP is not configured in this environment: the check fails cleanly
+    # Resend is not configured in this environment: the check fails cleanly
     # in the standard error shape instead of hanging or crashing.
     resp = client.post("/admin/settings/email/test", headers=headers)
     assert resp.status_code == 422
-    assert resp.json()["error"]["code"] == "smtp_not_configured"
+    assert resp.json()["error"]["code"] == "email_not_configured"
 
 
 def test_settings_legal_markdown(client):

@@ -28,9 +28,7 @@ import json
 import math
 import os
 import re
-import smtplib
 from datetime import date, datetime, time, timedelta, timezone
-from email.message import EmailMessage
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -72,6 +70,7 @@ from app.admin_auth import (
 )
 from app.audit import audit as audit_log_write, diff_dicts
 from app.deps import DEFAULT_SITE_URL
+from app import mail
 from app.pipeline import PLAN_LIMITS
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -1712,17 +1711,10 @@ async def test_email_settings(
     _csrf: bool = Depends(require_csrf),
     body: Optional[TestEmailBody] = None,
 ):
-    """SMTP check: sends a real message. Defaults to the signed-in admin's
-    own address; pass {"to_email": "..."} to send the check to another
-    address instead (admin-only)."""
-    host = await _get_setting(db, "smtp_host") or os.environ.get("SMTP_HOST")
-    port = await _get_setting(db, "smtp_port") or os.environ.get("SMTP_PORT")
-    user = await _get_setting(db, "smtp_user") or os.environ.get("SMTP_USER")
-    password = await _get_setting(db, "smtp_password") or os.environ.get("SMTP_PASSWORD")
-    sender = await _get_setting(db, "smtp_from") or os.environ.get("SMTP_FROM") or user
-    use_tls = await _get_setting(db, "smtp_use_tls")
-    if use_tls is None:
-        use_tls = True
+    """Email check: sends a real message via the shared Resend sender.
+    Defaults to the signed-in admin's own address; pass
+    {"to_email": "..."} to send the check to another address instead
+    (admin-only)."""
     to_addr = ((body.to_email if body else None) or "").strip() or admin.email
     if "@" not in to_addr or "." not in to_addr.rsplit("@", 1)[-1]:
         raise admin_error(
@@ -1730,32 +1722,23 @@ async def test_email_settings(
             "Enter a valid email address.",
             "Check the address and try again.",
         )
-    if not host:
+    if not mail.mail_configured():
         raise admin_error(
-            422, "smtp_not_configured",
-            "SMTP is not configured yet.",
-            "Fill in the SMTP host, port and credentials first.",
+            422, "email_not_configured",
+            "Email sending is not configured yet.",
+            "Set RESEND_API_KEY on Render first.",
         )
-    msg = EmailMessage()
-    msg["Subject"] = "Quick IMG Convert — SMTP check"
-    msg["From"] = sender or "Quick IMG Convert"
-    msg["To"] = to_addr
-    msg.set_content(
+    sent = await mail.send_mail(
+        to_addr,
+        "Quick IMG Convert — Email check",
         "This is a check message from the Quick IMG Convert admin panel.\n\n"
-        "If you received this email, SMTP is configured correctly."
+        "If you received this email, email sending is configured correctly.",
     )
-    try:
-        with smtplib.SMTP(str(host), int(port or 587), timeout=15) as server:
-            if use_tls:
-                server.starttls()
-            if user and password:
-                server.login(str(user), str(password))
-            server.send_message(msg)
-    except Exception as exc:  # pragma: no cover - needs a live SMTP server
+    if not sent:
         raise admin_error(
-            502, "smtp_failed",
-            f"Could not send the check email: {exc}",
-            "Check the SMTP host, port, credentials and firewall rules.",
+            502, "email_failed",
+            "Could not send the check email.",
+            "Check the Resend API key and try again.",
         )
     return {"sent": True, "to": to_addr}
 

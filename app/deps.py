@@ -45,11 +45,11 @@ class Settings:
     retention_hours: int = field(default_factory=lambda: int(_env("RETENTION_HOURS", "24")))
     env: str = field(default_factory=lambda: _env("ENV", "development"))
     api_docs: bool = field(default_factory=lambda: _env("API_DOCS", "false").lower() == "true")
-    smtp_host: str = field(default_factory=lambda: _env("SMTP_HOST", ""))
-    smtp_port: int = field(default_factory=lambda: int(_env("SMTP_PORT", "587")))
-    smtp_user: str = field(default_factory=lambda: _env("SMTP_USER", ""))
-    smtp_password: str = field(default_factory=lambda: _env("SMTP_PASSWORD", ""))
-    smtp_from: str = field(default_factory=lambda: _env("SMTP_FROM", ""))
+    # Transactional email goes through Resend's HTTPS API (port 443).
+    # The old SMTP settings were removed: Render's free tier blocks
+    # outbound SMTP ports, so SMTP could never deliver from here.
+    resend_api_key: str = field(default_factory=lambda: _env("RESEND_API_KEY", ""))
+    resend_from: str = field(default_factory=lambda: _env("RESEND_FROM", "onboarding@resend.dev"))
     google_client_id: str = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID", ""))
     pkr_per_usd: float = field(default_factory=lambda: float(_env("PKR_PER_USD", "280")))
     approval_window_hours: int = field(default_factory=lambda: int(_env("APPROVAL_WINDOW_HOURS", "24")))

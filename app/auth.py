@@ -228,8 +228,8 @@ async def _send_verification(db: AsyncSession, user: User) -> None:
 # 6-digit verification codes (the register flow sends one alongside the
 # verification link). Only the SHA-256 hash is stored; one active code
 # per user; 10-minute expiry; 5 failed attempts voids the code. Sending
-# is best-effort (mail.send_mail returns False without SMTP) and never
-# breaks registration — the caller reports otp_sent so the UI knows.
+# is best-effort (mail.send_mail returns False when email sending is
+# not configured) and never breaks registration — the caller reports otp_sent so the UI knows.
 OTP_TTL_MINUTES = 10
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_COOLDOWN_SECONDS = 60

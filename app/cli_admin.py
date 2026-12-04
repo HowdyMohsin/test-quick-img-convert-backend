@@ -163,10 +163,10 @@ async def cmd_check_config(_args) -> int:
         check("DATA_DIR writable", True, True, settings.data_dir)
     except OSError as exc:
         check("DATA_DIR writable", False, True, str(exc))
-    check("SMTP_HOST", bool(settings.smtp_host), False,
-          settings.smtp_host or "transactional email will not send")
-    if settings.smtp_host:
-        check("SMTP_FROM", bool(settings.smtp_from), True, settings.smtp_from)
+    check("RESEND_API_KEY", bool(settings.resend_api_key), False,
+          "transactional email will not send" if not settings.resend_api_key else "set")
+    if settings.resend_api_key:
+        check("RESEND_FROM", bool(settings.resend_from), True, settings.resend_from)
     check("GOOGLE_CLIENT_ID", bool(settings.google_client_id), False,
           "Google sign-in hidden" if not settings.google_client_id else "set")
     check("PKR_PER_USD", settings.pkr_per_usd > 0, False, str(settings.pkr_per_usd))
