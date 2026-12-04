@@ -1,30 +1,20 @@
-"""Transactional mail (v5 section 9): Resend HTTPS API, stdlib only.
+"""Transactional mail (v5 section 9): SMTP via environment, stdlib only.
 
-Render's free tier blocks outbound SMTP ports (25/465/587) — proven by
-a live admin SMTP test failing with "[Errno 101] Network is
-unreachable" even with correct SMTP credentials — so the old smtplib
-transport could never deliver from this service. Sending now goes
-through Resend's HTTPS API (port 443) with stdlib urllib only, no new
-dependency. Templates are rendered from the ``email_templates`` table
-with ``{name} {plan} {reference} {amount} {reason} {date} {link}``
-placeholders; the seed data supplies the default copy.
+All sending is synchronous smtplib executed in a thread (via
+``asyncio.to_thread``) so the async API never blocks. Templates are
+rendered from the ``email_templates`` table with ``{name} {plan}
+{reference} {amount} {reason} {date} {link}`` placeholders; the seed
+data supplies the default copy.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
-import urllib.error
-import urllib.request
+import smtplib
+from email.message import EmailMessage
 
 from .brand import BRAND_FROM_NAME
 from .deps import get_settings
-
-RESEND_API_URL = "https://api.resend.com/emails"
-# Resend's sender that needs no domain verification; the owner sets
-# RESEND_FROM to their own verified domain sender when ready.
-DEFAULT_RESEND_FROM = "onboarding@resend.dev"
 
 
 def render_template(subject: str, body: str, **values: object) -> tuple[str, str]:
@@ -38,54 +28,40 @@ def render_template(subject: str, body: str, **values: object) -> tuple[str, str
     return subject.format_map(_SafeDict(mapping)), body.format_map(_SafeDict(mapping))
 
 
-def _resend_from(settings) -> str:
-    """Configured sender, falling back to Resend's onboarding sender."""
-    return settings.resend_from or DEFAULT_RESEND_FROM
-
-
 def send_mail_sync(to_email: str, subject: str, body: str, html_body: str | None = None,
                     attachment: tuple[str, bytes] | None = None) -> None:
-    """Send one message via the Resend HTTPS API. Raises on failure
-    (caller logs). The API key is never included in any error message."""
+    """Send one message with smtplib. Raises on SMTP failure (caller logs)."""
     settings = get_settings()
-    api_key = settings.resend_api_key
-    if not api_key:
-        raise RuntimeError("Resend is not configured (RESEND_API_KEY is empty).")
-    payload: dict = {
-        "from": f"{BRAND_FROM_NAME} <{_resend_from(settings)}>",
-        "to": [to_email],
-        "subject": subject,
-        "text": body,
-    }
+    msg = EmailMessage()
+    msg["From"] = f"{BRAND_FROM_NAME} <{settings.smtp_from}>"
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg.set_content(body)
     if html_body:
-        payload["html"] = html_body
+        msg.add_alternative(html_body, subtype="html")
     if attachment is not None:
         filename, data = attachment
-        payload["attachments"] = [{
-            "filename": filename,
-            "content": base64.b64encode(data).decode("ascii"),
-        }]
-    req = urllib.request.Request(
-        RESEND_API_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
+        msg.add_attachment(data, maintype="application", subtype="pdf",
+                           filename=filename)
+    host = settings.smtp_host
+    port = settings.smtp_port
+    if port == 465:
+        server: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=20)
+    else:
+        server = smtplib.SMTP(host, port, timeout=20)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = ""
+        server.ehlo()
+        if port == 587:
+            server.starttls()
+            server.ehlo()
+        if settings.smtp_user:
+            server.login(settings.smtp_user, settings.smtp_password or "")
+        server.send_message(msg)
+    finally:
         try:
-            detail = exc.read().decode("utf-8", "replace")[:300]
+            server.quit()
         except Exception:
             pass
-        raise RuntimeError(f"Resend send failed (HTTP {exc.code}): {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Resend send failed: {exc.reason}") from exc
 
 
 async def send_mail(to_email: str, subject: str, body: str, html_body: str | None = None,
@@ -94,7 +70,7 @@ async def send_mail(to_email: str, subject: str, body: str, html_body: str | Non
     not configured or delivery fails, so auth flows are not blocked by
     a mail outage; the caller logs the failure."""
     settings = get_settings()
-    if not settings.resend_api_key:
+    if not settings.smtp_host:
         return False
     try:
         await asyncio.to_thread(send_mail_sync, to_email, subject, body,
@@ -106,4 +82,4 @@ async def send_mail(to_email: str, subject: str, body: str, html_body: str | Non
 
 def mail_configured() -> bool:
     settings = get_settings()
-    return bool(settings.resend_api_key)
+    return bool(settings.smtp_host and settings.smtp_from)

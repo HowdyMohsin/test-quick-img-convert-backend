@@ -507,7 +507,7 @@ def _register_account_routes(app: FastAPI) -> None:
             # Honeypot filled: pretend success, send nothing.
             return {"message": "Thanks for your message. We will reply soon."}
         settings = get_settings()
-        support = "support@quickimgconvert.com"
+        support = settings.smtp_from or "support@quickimgconvert.com"
         site_rows = await db.execute(
             select(SiteSetting).where(SiteSetting.key == "support_email"))
         row = site_rows.scalar_one_or_none()
