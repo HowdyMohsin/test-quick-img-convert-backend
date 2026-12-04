@@ -79,7 +79,33 @@ def _convert(client, upload_id, token):
     )
 
 
+def _seed_verify_otp(email, code="123456"):
+    # The API never reveals the OTP code; seed a known one directly
+    # (same pattern as test_auth) so the test can complete the sign-in.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session as SyncSession
+
+    from app.models import EmailOtp, User
+    from app.passwords import hash_token
+
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    with SyncSession(engine) as session:
+        user = session.query(User).filter_by(email=email).one()
+        session.add(EmailOtp(
+            user_id=user.id, purpose="verify", code_hash=hash_token(code),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ))
+        session.commit()
+    engine.dispose()
+
+
 def _register(client, email, token):
+    """Register + sign in via the OTP step.
+
+    Register creates NO session any more (owner rule 2026-12-05: not
+    a user until verified) — sign-in, and with it the guest-upload
+    adoption, now happens at POST /v1/auth/verify-otp, so the helper
+    completes that step too."""
     r = client.post(
         "/v1/auth/register",
         json={
@@ -92,6 +118,15 @@ def _register(client, email, token):
         headers={"X-CSRF-Token": token},
     )
     assert r.status_code == 200, r.text
+    assert "qic_session" not in r.cookies  # no session until verified
+    _seed_verify_otp(email)
+    r = client.post(
+        "/v1/auth/verify-otp",
+        json={"email": email, "code": "123456"},
+        headers={"X-CSRF-Token": token},
+    )
+    assert r.status_code == 200, r.text
+    assert "qic_session" in r.cookies
     return r
 
 
@@ -138,21 +173,11 @@ def _assert_no_store(r):
 def test_guest_upload_converts_after_register(client):
     # Before the fix this returned 403 "This upload belongs to someone
     # else." — the upload stayed on the device key while the convert
-    # resolved the owner as the new user key.
+    # resolved the owner as the new user key. Sign-in (now completed
+    # at verify-otp) adopts the device's uploads to the user.
     upload_id = _guest_upload(client)
     token = _csrf(client)
-    r = client.post(
-        "/v1/auth/register",
-        json={
-            "name": "Adopt Test",
-            "email": "adopt-test-20261126@example.com",
-            "password": "correct-horse-battery-1",
-            "terms_accepted": True,
-            "remember_me": False,
-        },
-        headers={"X-CSRF-Token": token},
-    )
-    assert r.status_code == 200, r.text
+    _register(client, "adopt-test-20261126@example.com", token)
 
     r = _convert(client, upload_id, token)
     assert r.status_code == 202, r.text

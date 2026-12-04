@@ -135,6 +135,33 @@ def mark_verified(db_path: str, email: str = "alice@example.com") -> None:
     db_write(db_path, _fn)
 
 
+def sign_in(client: TestClient, email: str = "alice@example.com",
+            password: str = VALID_PASSWORD):
+    """Mark the user verified, then log in.
+
+    Register creates NO session any more (owner rule 2026-12-05: not
+    a user until verified), so tests that need a signed-in client
+    sign in this way instead of relying on the register response."""
+    mark_verified(client.db_path, email)
+    r = login(client, email, password)
+    assert r.status_code == 200, r.text
+    return r
+
+
+def user_id_for(db_path: str, email: str = "alice@example.com") -> str:
+    """The user's id from the DB (register no longer signs in, so
+    tests that only need the id read it here instead of /v1/me)."""
+    out = []
+
+    def _fn(s):
+        from app.models import User
+
+        out.append(s.query(User).filter_by(email=email).one().id)
+
+    db_write(db_path, _fn)
+    return out[0]
+
+
 def seed_reset_otp(db_path: str, user_id: str, code: str = "12345678") -> None:
     """Insert one active reset OTP row with a known code (the API never
     reveals the code in cleartext any more)."""
@@ -160,8 +187,13 @@ def test_register_login_me_logout(env_client):
     assert r.status_code == 200, r.text
     assert r.json()["user"]["plan"] == "free"
     assert r.json()["email_verified"] is False
-    assert "qic_session" in r.cookies
+    # Register creates NO session (owner rule 2026-12-05: not a user
+    # until verified) — /v1/me is 401 until the user signs in, which
+    # happens at verify-otp (or login once verified).
+    assert "qic_session" not in r.cookies
+    assert c.get("/v1/me").status_code == 401
 
+    sign_in(c)
     me = c.get("/v1/me")
     assert me.status_code == 200, me.text
     assert me.json()["user"]["email"] == "alice@example.com"
@@ -199,6 +231,11 @@ def test_register_sends_otp_only_no_verification_link(env_client):
 def test_register_duplicate_email(env_client):
     c = env_client
     assert register(c).status_code == 200
+    # Same email while still unverified REPLACES the row (owner rule
+    # 2026-12-05: an unverified row is not a user) — no 409.
+    assert register(c).status_code == 200
+    # Once verified, the email is taken.
+    mark_verified(c.db_path)
     r = register(c)
     assert r.status_code == 409
     assert r.json()["error"]["code"] == "email_taken"
@@ -270,6 +307,7 @@ def test_login_lockout_after_repeated_failures(env_client):
 def test_banned_user_blocked_on_login_and_api(env_client):
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)  # the session on c is created BEFORE the ban
 
     def _ban(s):
         from app.models import User
@@ -331,7 +369,7 @@ def test_forgot_password_returns_reset_code(env_client):
 def test_verify_reset_otp_flow_resets_password(env_client):
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    user_id = user_id_for(c.db_path)
     # The API never reveals the reset code; seed the row directly.
     seed_reset_otp(c.db_path, user_id)
     code = "12345678"
@@ -362,7 +400,7 @@ def test_verify_reset_otp_wrong_and_expired(env_client):
 
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    user_id = user_id_for(c.db_path)
     seed_reset_otp(c.db_path, user_id)
     code = "12345678"
     wrong = "00000000" if code != "00000000" else "11111111"
@@ -397,7 +435,8 @@ def test_password_minimum_is_8(env_client):
 def test_reset_password_flow(env_client):
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    sign_in(c)  # c's session is the one the reset must revoke
+    user_id = user_id_for(c.db_path)
     insert_email_token(c.db_path, user_id, "reset", "reset-token-123")
     r = post(c, "/v1/auth/reset-password",
              {"token": "reset-token-123", "password": "brand new password here"})
@@ -419,10 +458,12 @@ def test_reset_password_flow(env_client):
 def test_verify_email_flow(env_client):
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    user_id = user_id_for(c.db_path)
     insert_email_token(c.db_path, user_id, "verify", "verify-token-123")
     r = post(c, "/v1/auth/verify-email", {"token": "verify-token-123"})
     assert r.status_code == 200, r.text
+    # Sign in after the verify: the email is verified now, so login works.
+    assert login(c).status_code == 200
     assert c.get("/v1/me").json()["user"]["email_verified"] is True
 
 
@@ -437,6 +478,7 @@ def test_resend_verification_no_cooldown_while_off(env_client):
 
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)  # resend-verification needs a signed-in user
     r = post(c, "/v1/auth/resend-verification")
     assert r.status_code == 200, r.text
 
@@ -502,7 +544,7 @@ def test_verify_otp_signs_in_after_login_block(env_client):
     # user in (session cookie set, /v1/me works).
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    user_id = user_id_for(c.db_path)
     from app.main import create_app
 
     fresh = TestClient(create_app())
@@ -536,6 +578,7 @@ def test_verify_otp_signs_in_after_login_block(env_client):
 def test_change_password_revokes_other_sessions(env_client):
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)  # c's session is the current one that must survive
     from app.main import create_app
 
     other = TestClient(create_app())
@@ -559,7 +602,9 @@ def test_change_email_token_click_swaps_email(env_client):
     # the re-enable), using a token seeded the way the endpoint does.
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    sign_in(c)  # change-email needs a signed-in user; the session
+    # stays valid across the swap (it is keyed by user id)
+    user_id = user_id_for(c.db_path)
     insert_email_token(c.db_path, user_id, "change_email", "change-token-1",
                        new_email="alice.new@example.com")
     r2 = post(c, "/v1/auth/verify-email", {"token": "change-token-1"})
@@ -570,6 +615,7 @@ def test_change_email_token_click_swaps_email(env_client):
 def test_sessions_list_and_revoke(env_client):
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)  # the one session listed first is this sign-in
     r = c.get("/v1/auth/sessions")
     assert r.status_code == 200, r.text
     sessions = r.json()["sessions"]
@@ -604,6 +650,7 @@ def test_google_signin_not_configured(env_client):
 def test_export_download(env_client):
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)
     r = c.get("/v1/me/export")
     assert r.status_code == 200
     assert "attachment" in r.headers["content-disposition"]
@@ -615,6 +662,7 @@ def test_export_download(env_client):
 def test_delete_account(env_client):
     c = env_client
     assert register(c).status_code == 200
+    sign_in(c)
     r = post(c, "/v1/me/delete", {"password": VALID_PASSWORD, "confirmation": "delete"})
     assert r.status_code == 400  # must type DELETE exactly
     r = post(c, "/v1/me/delete", {"password": VALID_PASSWORD, "confirmation": "DELETE"})

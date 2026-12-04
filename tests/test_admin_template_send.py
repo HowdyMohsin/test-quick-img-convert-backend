@@ -18,7 +18,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import auth, mail
 from app.models import Base, EmailTemplate
-from test_auth import db_write, env_client, insert_email_token, post, register  # noqa: F401
+from test_auth import (  # noqa: F401
+    db_write, env_client, insert_email_token, login, post, register,
+    sign_in, user_id_for,
+)
 
 
 def test_body_looks_like_html():
@@ -218,11 +221,13 @@ def test_issue_otp_uses_admin_template(env_client, monkeypatch):
 def test_welcome_email_sent_on_verification(env_client, monkeypatch):
     c = env_client
     assert register(c).status_code == 200
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    user_id = user_id_for(c.db_path)
     insert_email_token(c.db_path, user_id, "verify", "welcome-token-1")
     calls = _capture(monkeypatch)
     r = post(c, "/v1/auth/verify-email", {"token": "welcome-token-1"})
     assert r.status_code == 200, r.text
+    # Sign in after the verify to read /v1/me (register signs in no longer).
+    assert login(c).status_code == 200
     assert c.get("/v1/me").json()["user"]["email_verified"] is True
     welcome = [call for call in calls
                if call["subject"] == "Welcome to Quick IMG Convert"]
@@ -247,7 +252,8 @@ def test_email_change_notice_passes_old_email(env_client, monkeypatch):
                     "sent to your old email address.")
 
     db_write(c.db_path, _set_tpl)
-    user_id = c.get("/v1/me").json()["user"]["id"]
+    sign_in(c)  # change-email verify needs the session for the /v1/me check
+    user_id = user_id_for(c.db_path)
     insert_email_token(c.db_path, user_id, "change_email", "change-token-1",
                        new_email="alice.new@example.com")
     calls = _capture(monkeypatch)

@@ -11,7 +11,9 @@ verified against Render after deploy.
 
 from datetime import datetime, timedelta, timezone
 
-from test_auth import csrf, db_write, env_client, post, register  # noqa: F401
+from test_auth import (  # noqa: F401
+    csrf, db_write, env_client, post, register, sign_in,
+)
 
 OTP_CODE = "123456"
 
@@ -92,6 +94,7 @@ def test_resend_verification_sends_nothing_when_verification_off(env_client):
     # (owner order 2026-12-05: OTP only on register), so the first
     # resend succeeds at once — there is no token to age first.
     assert register(env_client).status_code == 200
+    sign_in(env_client)  # resend-verification needs a signed-in user
     resp = post(env_client, "/v1/auth/resend-verification", {})
     assert resp.status_code == 200, resp.text
 
@@ -129,6 +132,7 @@ def test_change_email_applies_immediately_when_verification_off(env_client):
     resp = register(env_client)
     assert resp.status_code == 200, resp.text
     user_id = resp.json()["user"]["id"]
+    sign_in(env_client)  # change-email needs a signed-in user
     resp = post(env_client, "/v1/auth/change-email",
                 {"new_email": "alice-new@example.com", "password": VALID_PASSWORD})
     assert resp.status_code == 200, resp.text

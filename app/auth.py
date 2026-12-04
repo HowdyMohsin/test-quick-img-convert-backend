@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import email_html, mail, passwords
@@ -42,7 +42,10 @@ from .deps import (
     parse_user_agent,
     require_csrf,
 )
-from .models import AuthIdentity, EmailOtp, EmailToken, Notification, Session, SiteSetting, User
+from .models import (
+    AuthIdentity, EmailOtp, EmailToken, Job, Notification, PaymentRequest,
+    Session, SiteSetting, Subscription, User,
+)
 from .pipeline import get_default_store, reassign_owner
 from .quotas import device_owner_key, get_or_create_device_id, user_owner_key
 from .rate_limit import (
@@ -68,6 +71,68 @@ def normalize_email(email: str) -> str:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------- "no unverified" rule
+# Owner order 2026-12-05: there is NO "unverified" user state — a user
+# is only a real user once verified; if not verified, they are NOT a
+# user. The user row IS created at register (the EmailOtp rows need
+# the FK, and the OTP flow needs a row to attach to), but it is only
+# a pending row until verify-otp marks it verified: it never blocks
+# a new registration with the same email, it never appears in the
+# admin user list, and it is cleaned up if it stays unverified.
+# No pending-registration table, no worker/cron — the cleanup below
+# runs lazily on register/login. Window: 24 hours.
+UNVERIFIED_CLEANUP_HOURS = 24
+
+
+async def _delete_unverified_user(db: AsyncSession, user: User) -> None:
+    """Delete one unverified (not-a-user) row and everything that
+    references it, so PostgreSQL accepts the user-row delete (the
+    user-id FKs have no cascade). That is the auth artifacts
+    (EmailOtp, EmailToken, sessions, auth identities), the welcome
+    notification register itself created, and — for the same reason —
+    subscriptions and payment requests, which an unverified row
+    should never have but would block the delete if it did. Job rows
+    keep their history but lose the user link (``user_id`` is
+    nullable); uploads are keyed by ``owner_key`` (no FK) and are
+    left alone. Does NOT commit — the caller commits."""
+    for model in (EmailOtp, EmailToken, Session, Notification,
+                  AuthIdentity, Subscription, PaymentRequest):
+        await db.execute(delete(model).where(model.user_id == user.id))
+    await db.execute(
+        update(Job).where(Job.user_id == user.id).values(user_id=None))
+    await db.delete(user)
+
+
+async def cleanup_stale_unverified_users(db: AsyncSession) -> int:
+    """Lazy cleanup: delete unverified users older than
+    ``UNVERIFIED_CLEANUP_HOURS`` (24h) with their auth artifacts.
+    One row that cannot be deleted (e.g. an unexpected FK left over)
+    is skipped and logged — it must never break the register/login
+    that triggered the cleanup. Returns how many rows were removed."""
+    cutoff = _now() - timedelta(hours=UNVERIFIED_CLEANUP_HOURS)
+    result = await db.execute(
+        select(User).where(
+            User.email_verified_at.is_(None),
+            User.created_at < cutoff,
+            User.deleted_at.is_(None),
+        )
+    )
+    removed = 0
+    for user in result.scalars().all():
+        try:
+            await _delete_unverified_user(db, user)
+            removed += 1
+        except Exception:
+            log.warning(
+                "cleanup: could not delete stale unverified user %s; "
+                "leaving the row in place", user.email, exc_info=True)
+    if removed:
+        await db.commit()
+        log.info("cleanup: removed %d stale unverified user(s) older "
+                 "than %dh", removed, UNVERIFIED_CLEANUP_HOURS)
+    return removed
 
 
 async def get_template(db: AsyncSession, key: str) -> tuple[str, str] | None:
@@ -535,12 +600,33 @@ async def register(
     if pw_error:
         await record_auth_attempt(db, "register", email, ip, False)
         raise api_error(400, "weak_password", pw_error, "Choose a stronger password.")
+    # Lazy cleanup first (24h window): stale unverified rows go
+    # before the lookup below, so they can never block a register.
+    await cleanup_stale_unverified_users(db)
     existing = await db.execute(select(User).where(User.email == email))
-    if existing.scalar_one_or_none() is not None:
-        await record_auth_attempt(db, "register", email, ip, False)
-        raise api_error(409, "email_taken",
-                        "An account with this email already exists.",
-                        "Sign in instead, or reset your password.")
+    existing_user = existing.scalar_one_or_none()
+    if existing_user is not None:
+        if existing_user.email_verified_at is not None:
+            await record_auth_attempt(db, "register", email, ip, False)
+            raise api_error(409, "email_taken",
+                            "An account with this email already exists.",
+                            "Sign in instead, or reset your password.")
+        # An UNVERIFIED row is not a user: delete it (and its OTP /
+        # token rows) and create a fresh row below. This also fixes
+        # the 409-after-500: a register that failed midway left an
+        # unverified row that used to block every retry.
+        try:
+            await _delete_unverified_user(db, existing_user)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            log.warning(
+                "register: could not remove unverified row for %s; "
+                "keeping the 409", email, exc_info=True)
+            await record_auth_attempt(db, "register", email, ip, False)
+            raise api_error(409, "email_taken",
+                            "An account with this email already exists.",
+                            "Sign in instead, or reset your password.") from None
     user = User(
         email=email,
         display_name=body.name.strip(),
@@ -550,9 +636,11 @@ async def register(
     db.add(user)
     await db.commit()
     await record_auth_attempt(db, "register", email, ip, True)
-    token, sess = await create_session(db, user, request, body.remember_me)
-    set_session_cookie(response, token, body.remember_me)
-    _adopt_device_uploads(request, user)
+    # NO session at register (owner rule 2026-12-05: the user is not a
+    # user until verified). No session cookie is set and guest uploads
+    # are NOT adopted here — sign-in happens at POST /v1/auth/verify-otp,
+    # which creates the session and adopts the uploads. (remember_me
+    # is therefore honoured at verify-otp, not here.)
     await add_notification(
         db, user.id, "welcome",
         "Welcome to Quick IMG Convert",
@@ -622,6 +710,9 @@ async def login(
         raise api_error(429, "login_locked",
                         f"Too many failed sign-in attempts. Try again in {locked} seconds.",
                         f"Wait {locked} seconds and try again.")
+    # Lazy cleanup (24h window) runs BEFORE the lookup, so a stale
+    # unverified row can never be the row this login then acts on.
+    await cleanup_stale_unverified_users(db)
     result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
     ok = False

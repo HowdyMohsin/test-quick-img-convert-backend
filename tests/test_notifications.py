@@ -57,6 +57,24 @@ def _csrf(client):
     return r.json()["csrf_token"]
 
 
+def _mark_verified(email):
+    # Register creates no session any more (owner rule 2026-12-05):
+    # mark the account verified directly so the test can sign in.
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session as SyncSession
+
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    with SyncSession(engine) as session:
+        from app.models import User
+
+        user = session.query(User).filter_by(email=email).one()
+        user.email_verified_at = datetime.now(timezone.utc)
+        session.commit()
+    engine.dispose()
+
+
 def test_notifications_routes_are_mounted(client):
     # Before the fix this returned 404 (route not mounted at all);
     # mounted + unauthenticated it must be 401.
@@ -73,6 +91,21 @@ def test_notifications_list_after_register(client):
             "email": "notif-test-20261126@example.com",
             "password": "correct-horse-battery-1",
             "terms_accepted": True,
+            "remember_me": False,
+        },
+        headers={"X-CSRF-Token": token},
+    )
+    assert r.status_code == 200, r.text
+
+    # Register creates no session any more: verify + sign in first,
+    # then the welcome notification (created at registration) is listed.
+    _mark_verified("notif-test-20261126@example.com")
+    token = _csrf(client)
+    r = client.post(
+        "/v1/auth/login",
+        json={
+            "email": "notif-test-20261126@example.com",
+            "password": "correct-horse-battery-1",
             "remember_me": False,
         },
         headers={"X-CSRF-Token": token},

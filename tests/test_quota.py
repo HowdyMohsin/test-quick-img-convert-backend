@@ -107,6 +107,23 @@ def test_free_quota_25_per_day_via_me(env_client):
         "password": VALID_PASSWORD, "terms_accepted": True,
     }, headers={"X-CSRF-Token": csrf()})
     assert r.status_code == 200, r.text
+    # Register creates no session any more (owner rule 2026-12-05):
+    # verify + sign in first, then /v1/me reports the quota.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session as SyncSession
+
+    engine = create_engine(f"sqlite:///{c.db_path}")
+    with SyncSession(engine) as session:
+        from app.models import User
+
+        user = session.query(User).filter_by(email="alice@example.com").one()
+        user.email_verified_at = datetime.now(timezone.utc)
+        session.commit()
+    engine.dispose()
+    r = c.post("/v1/auth/login", json={
+        "email": "alice@example.com", "password": VALID_PASSWORD,
+    }, headers={"X-CSRF-Token": csrf()})
+    assert r.status_code == 200, r.text
     me = c.get("/v1/me").json()
     assert me["usage"]["limit"] == 25
     assert me["usage"]["used"] == 0

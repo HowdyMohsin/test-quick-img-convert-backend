@@ -13,7 +13,9 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
-from test_auth import VALID_PASSWORD, csrf, db_write, env_client, post, register  # noqa: F401
+from test_auth import (  # noqa: F401
+    VALID_PASSWORD, csrf, db_write, env_client, post, register, sign_in,
+)
 from test_otp_captcha import _seed_otp, _set_otp_created
 
 
@@ -155,6 +157,8 @@ def test_resend_endpoints_include_code_length(env_client):
     assert r.json()["code_length"] == 6
     # Registration creates no verify token any more (OTP only), so the
     # link resend works at once — no token to age past the cooldown.
+    # (resend-verification needs a signed-in user.)
+    sign_in(c)
     r = post(c, "/v1/auth/resend-verification", {})
     assert r.status_code == 200, r.text
     assert r.json()["code_length"] == 6

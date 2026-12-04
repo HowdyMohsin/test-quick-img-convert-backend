@@ -787,7 +787,14 @@ async def list_users(
     db: AsyncSession = Depends(get_db),
     admin=Depends(require_admin("users", "read")),
 ):
-    stmt = select(User).where(User.deleted_at.is_(None))
+    # "No unverified" rule (owner order 2026-12-05): only VERIFIED
+    # users are users — unverified rows never appear in the list (and
+    # the paginated total counts verified users only, so the footer
+    # count is real users, not pending rows).
+    stmt = select(User).where(
+        User.deleted_at.is_(None),
+        User.email_verified_at.is_not(None),
+    )
     if q:
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(
@@ -848,6 +855,14 @@ async def user_detail(
     admin=Depends(require_admin("users", "read")),
 ):
     user = await _get_user_or_404(db, user_id)
+    # "No unverified" rule (owner order 2026-12-05): an unverified id
+    # is not a user, so the detail endpoint 404s for it (same as a
+    # missing id). Other admin user endpoints keep _get_user_or_404
+    # as-is, so a stuck unverified row can still be removed by an
+    # admin through DELETE /admin/users/{user_id}.
+    if user.email_verified_at is None:
+        raise admin_error(404, "user_not_found", "No user with that id exists.",
+                          "Check the user id and try again.")
     tz = _quota_tz()
     today = datetime.now(tz).date()
     today_start, today_end = _day_bounds_utc(today, tz)
