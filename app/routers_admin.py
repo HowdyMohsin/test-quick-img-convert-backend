@@ -1346,7 +1346,7 @@ LIMITS_SETTING_KEYS = (
     "max_upload_mb", "max_batch_files",
 )
 
-EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code")
+EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code", "new_email")
 
 # Email settings live ONLY in the admin panel (the site_settings
 # table). There are NO environment variables for email: the owner
