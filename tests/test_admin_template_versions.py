@@ -188,6 +188,50 @@ def test_test_email_is_seeded(client):
             assert "{name}" in row.body
             assert "Test email" in row.body
             assert "Start converting" in row.body
+            # The logo is inline SVG — email clients block the external
+            # logo file, so no external <img> may remain in the body.
+            assert "logo-mark.svg" not in row.body
+            assert "<svg" in row.body
+            assert 'viewBox="0 0 40 40"' in row.body
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_seed_heals_test_email_body_to_inline_svg(client):
+    """seed() heals an existing test_email row that still carries the
+    old external logo <img>: its body becomes the seeded one with the
+    inline SVG logo. A body the admin already edited to something else
+    is left alone — seed() runs on every deploy, so an admin's explicit
+    choice must survive redeploys."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models import EmailTemplate
+    from app.seed import seed
+
+    old_body = ('<p>Hi {name}</p><img src="https://test-quick-img-convert-'
+                'frontend.vercel.app/logo-mark.svg" alt="x">')
+
+    async def _run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{client.db_path}")
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+        async with factory() as db:
+            db.add(EmailTemplate(key="test_email",
+                                 subject="Test email — Quick IMG Convert",
+                                 body=old_body))
+            await db.commit()
+            await seed(db)
+            row = await db.get(EmailTemplate, "test_email")
+            assert row is not None
+            assert "logo-mark.svg" not in row.body
+            assert "<svg" in row.body
+            assert "fast, free and secure." in row.body
+            # Second run: an admin edit to the body survives the seed.
+            row.body = "Custom test body {name}."
+            await db.commit()
+            await seed(db)
+            row = await db.get(EmailTemplate, "test_email")
+            assert row.body == "Custom test body {name}."
         await engine.dispose()
 
     asyncio.run(_run())

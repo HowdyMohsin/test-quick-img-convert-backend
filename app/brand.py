@@ -6,7 +6,7 @@ never hard-code these strings in components or handlers.
 """
 
 BRAND_NAME = "Quick IMG Convert"
-BRAND_TAGLINE = "Convert images, RAW, audio, video and PDF — fast, free and private."
+BRAND_TAGLINE = "Convert images, RAW, audio, video and PDF — fast, free and secure."
 BRAND_HOME_H1 = "Free online file converter"
 BRAND_SUPPORT_EMAIL = "support@quickimgconvert.com"
 BRAND_FROM_NAME = "Quick IMG Convert"

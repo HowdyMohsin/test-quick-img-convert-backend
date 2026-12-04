@@ -159,9 +159,9 @@ EMAIL_TEMPLATES = [
 <tr><td align="center" style="padding:28px 16px;">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;">
 <tr><td align="center" style="background:linear-gradient(135deg, #0a4aa6 0%, #1b78e6 55%, #2b9bff 100%);padding:30px 24px 26px;">
-<img src="https://test-quick-img-convert-frontend.vercel.app/logo-mark.svg" alt="Quick IMG Convert" width="48" height="48" style="display:block;border:0;border-radius:50%;background-color:#ffffff;padding:6px;">
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 40 40" style="display:block;border-radius:50%;background-color:#ffffff;padding:6px;" role="img" aria-label="Quick IMG Convert"><rect x="1" y="1" width="38" height="38" rx="10" fill="#4F46E5"/><path d="M22 6 L12 22 h6 L16 34 L28 17 h-6 z" fill="#fff"/></svg>
 <div style="color:#ffffff;font-size:22px;font-weight:700;line-height:28px;margin-top:14px;">Quick IMG Convert</div>
-<div style="color:#dbeafe;font-size:13px;line-height:18px;margin-top:6px;">Convert images, RAW, audio, video and PDF &mdash; fast, free and private.</div>
+<div style="color:#dbeafe;font-size:13px;line-height:18px;margin-top:6px;">Convert images, RAW, audio, video and PDF &mdash; fast, free and secure.</div>
 </td></tr>
 <tr><td align="center" style="padding:32px 32px 8px;">
 <div style="color:#0f172a;font-size:22px;font-weight:700;line-height:28px;">Test email</div>
@@ -256,9 +256,19 @@ async def seed(db: AsyncSession) -> dict[str, int]:
         ))
         counts["announcements"] += 1
     for key, subject, body in EMAIL_TEMPLATES:
-        if await db.get(EmailTemplate, key) is None:
+        row = await db.get(EmailTemplate, key)
+        if row is None:
             db.add(EmailTemplate(key=key, subject=subject, body=body))
             counts["email_templates"] += 1
+        elif key == "test_email" and "logo-mark.svg" in (row.body or ""):
+            # The test_email seed now carries the logo as inline SVG
+            # (email clients block the external logo file). Heal a row
+            # seeded before that change so the live default template
+            # shows the logo. A body the admin already edited to
+            # something else is never overwritten — seed() runs on
+            # every deploy, so an admin's explicit choice must survive
+            # redeploys, like every other backfill in this function.
+            row.body = body
     for key, value in SITE_SETTINGS.items():
         if await db.get(SiteSetting, key) is None:
             db.add(SiteSetting(key=key, value=value))

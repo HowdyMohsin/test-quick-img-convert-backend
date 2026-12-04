@@ -497,6 +497,28 @@ def test_settings_email_placeholders_and_smtp_check_shape(client, monkeypatch):
     assert resp.json() == {"sent": True, "to": "check@example.com", "via": "smtp"}
 
 
+def test_settings_email_placeholders_include_receipt_and_old_email(client):
+    """{receipt_no} (payment_approved) and {old_email}
+    (email_change_notice) are real placeholders the senders pass, so
+    a template using them must save instead of 422."""
+    login_super(client)
+    headers = csrf_headers(client)
+    resp = client.patch(
+        "/admin/settings/email",
+        json={"templates": [
+            {"key": "payment_approved", "subject": "Approved {receipt_no}",
+             "body": "Receipt {receipt_no} for the {plan} plan."},
+            {"key": "email_change_notice", "subject": "Changed",
+             "body": "From {old_email} to {new_email}."},
+        ]},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    resp = client.get("/admin/settings/email")
+    assert "{receipt_no}" in resp.json()["placeholders"]
+    assert "{old_email}" in resp.json()["placeholders"]
+
+
 def test_email_legacy_rows_hidden_but_used_for_sending(client, monkeypatch):
     """Legacy smtp_* rows (saved before this build) are never shown in
     the form — GET stays empty and the *_set flags stay false — but the

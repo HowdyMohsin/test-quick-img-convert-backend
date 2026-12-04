@@ -229,3 +229,31 @@ def test_welcome_email_sent_on_verification(env_client, monkeypatch):
     assert "Hi Alice," in welcome[0]["body"]
     assert "25 free conversions" in welcome[0]["body"]
     assert welcome[0]["html"] is None  # seed welcome body is plain text
+
+
+def test_email_change_notice_passes_old_email(env_client, monkeypatch):
+    """The change-email notice goes to the OLD address and its sender
+    passes {old_email}, so a saved template can say which address the
+    account moved from and which it moved to."""
+    c = env_client
+    assert register(c).status_code == 200
+
+    def _set_tpl(s):
+        row = s.query(EmailTemplate).filter_by(key="email_change_notice").one()
+        row.subject = "Your email address was changed"
+        row.body = ("Hi {name}, your email address was changed from "
+                    "{old_email} to {new_email}. This same email was also "
+                    "sent to your old email address.")
+
+    db_write(c.db_path, _set_tpl)
+    user_id = c.get("/v1/me").json()["user"]["id"]
+    insert_email_token(c.db_path, user_id, "change_email", "change-token-1",
+                       new_email="alice.new@example.com")
+    calls = _capture(monkeypatch)
+    r = post(c, "/v1/auth/verify-email", {"token": "change-token-1"})
+    assert r.status_code == 200, r.text
+    assert c.get("/v1/me").json()["user"]["email"] == "alice.new@example.com"
+    assert len(calls) == 1
+    assert calls[0]["to"] == "alice@example.com"
+    assert "alice@example.com" in calls[0]["body"]
+    assert "alice.new@example.com" in calls[0]["body"]

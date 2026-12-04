@@ -833,6 +833,7 @@ async def verify_email(
                 "Hi {name},\n\nThe email address on your account was changed to {new_email}.\n\n"
                 "If this was not you, contact support right away.",
                 name=user.display_name or "there", new_email=user.email,
+                old_email=old_email,
             )
             return {"message": "Your email address has been changed."}
         user.email_verified_at = _now()
