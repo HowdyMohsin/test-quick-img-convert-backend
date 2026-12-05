@@ -71,6 +71,30 @@ def _api_post(secret_key: str, path: str, data: dict) -> dict:
                   "Check the Stripe test keys in the admin panel.")
 
 
+def _api_get(secret_key: str, path: str) -> dict:
+    """GET one call from the Stripe API. Raises ApiError with Stripe's
+    own message on failure (never a raw traceback)."""
+    req = urllib.request.Request(
+        f"{STRIPE_API_BASE}/{path}", method="GET",
+        headers={
+            "Authorization": "Basic " + base64.b64encode(
+                f"{secret_key}:".encode()).decode(),
+            "Stripe-Version": "2024-06-20",
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode())
+        except Exception:
+            payload = {}
+        message = ((payload.get("error") or {}).get("message")
+                   or f"Stripe request failed ({exc.code}).")
+        raise err(400, "stripe_error", message,
+                  "Check the Stripe test keys in the admin panel.")
+
+
 def _parse_signature(header: str) -> tuple[int, list[str]]:
     parts: dict[str, list[str]] = {}
     for item in header.split(","):
@@ -183,6 +207,26 @@ class StripeProvider(PaymentProvider):
             "amount_cents": amount_cents,
             "currency": "USD",
         }
+
+    @classmethod
+    def retrieve_checkout_session(cls, secret_key: str,
+                                  session_id: str) -> dict:
+        """Fetch a Checkout Session from Stripe (GET). Used by the
+        success-redirect confirm step: the webhook is the source of
+        truth, but the redirect must also apply the upgrade when the
+        webhook has not (yet) arrived — e.g. the webhook secret is
+        not configured. Raises ApiError when Stripe rejects the id."""
+        if not _is_test_secret(str(secret_key or "").strip()):
+            raise err(400, "provider_unavailable",
+                      "Stripe test keys are not configured yet.",
+                      "Add the Stripe test keys (sk_test_… / pk_test_…) in the admin panel.")
+        sid = str(session_id or "").strip()
+        if not sid.startswith("cs_test_") and not sid.startswith("cs_live_"):
+            raise err(400, "invalid_session",
+                      "That checkout session id is not valid.",
+                      "Start the upgrade again from the pricing page.")
+        return _api_get(str(secret_key).strip(),
+                        f"checkout/sessions/{urllib.parse.quote(sid)}")
 
     @classmethod
     def supports_coupon(cls, coupon: Any) -> tuple[bool, str]:

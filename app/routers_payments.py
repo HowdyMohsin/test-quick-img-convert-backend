@@ -57,6 +57,10 @@ class CheckoutBody(BaseModel):
     coupon_code: Optional[str] = None
 
 
+class StripeConfirmBody(BaseModel):
+    session_id: str
+
+
 class CancelBody(BaseModel):
     request_id: str
 
@@ -200,6 +204,64 @@ async def checkout(body: CheckoutBody, request: Request,
     result["total_cents"] = total_cents
     result["original_cents"] = base_cents
     return result
+
+
+# ------------------------------------------------- stripe success confirm
+@router.post("/stripe/confirm")
+async def stripe_confirm(body: StripeConfirmBody, request: Request,
+                         user=Depends(get_current_user), db=Depends(get_db)):
+    """Confirm a Stripe Checkout Session after the success redirect.
+
+    The webhook is the source of truth, but the success redirect must
+    also apply the upgrade when the webhook has not (yet) arrived —
+    e.g. the Stripe webhook secret is not configured, so the webhook
+    is rejected. This endpoint re-verifies the session live with
+    Stripe (secret key) and applies the same checkout.session.completed
+    event the webhook would have delivered. Idempotent: when the
+    webhook already applied the upgrade, the subscription is found
+    and the call returns the current plan without duplicating it.
+    Rate limit 5/min per user."""
+    models = _models()
+    _require_verified(user)
+    enforce_rate_limit(f"stripe-confirm:{user.id}:{client_ip(request)}", 5, 60)
+    from app.payments.stripe import StripeProvider
+    cls = StripeProvider
+    _cls, _row, config, enabled, configured = await _provider_status(db, models, "stripe")
+    if not enabled or not configured:
+        raise err(400, "provider_unavailable",
+                  "Stripe is not available right now.",
+                  "Choose another payment method.")
+    secret_key = str(config.get("secret_key") or "").strip()
+    session = cls.retrieve_checkout_session(secret_key, body.session_id)
+    # The session must be a paid subscription checkout for THIS user.
+    # Never apply another user's session (or an unpaid one).
+    meta = session.get("metadata") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    if str(meta.get("user_id") or "") != str(user.id):
+        raise err(403, "session_not_yours",
+                  "That checkout session does not belong to this account.",
+                  "Start the upgrade again from the pricing page.")
+    if session.get("mode") != "subscription":
+        raise err(400, "invalid_session",
+                  "That checkout session is not a subscription.",
+                  "Start the upgrade again from the pricing page.")
+    if session.get("payment_status") != "paid":
+        raise err(400, "payment_not_complete",
+                  "That payment has not completed yet.",
+                  "Wait a moment and try again, or check the payment in Stripe.")
+    # Replay the checkout.session.completed event through the same
+    # normalize + apply path the webhook uses.
+    payload = {"id": str(session.get("id") or body.session_id),
+               "type": "checkout.session.completed",
+               "data": {"object": session}}
+    normalized = cls.normalize_event("checkout.session.completed", payload)
+    outcome = await apply_event(db, models, normalized)
+    # Refresh the user so the returned plan is current.
+    await db.refresh(user)
+    return {"status": "ok", "applied": outcome.get("status"),
+            "plan": getattr(user, "plan", None),
+            "session_id": str(session.get("id") or body.session_id)}
 
 
 # ----------------------------------------------------------- manual submit

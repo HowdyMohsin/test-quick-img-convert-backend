@@ -91,6 +91,7 @@ ENV_CONFIG: dict[str, dict[str, str]] = {
     "stripe": {
         "secret_key": "STRIPE_SECRET_KEY",
         "publishable_key": "STRIPE_PUBLISHABLE_KEY",
+        "webhook_secret": "STRIPE_WEBHOOK_SECRET",
     },
 }
 
