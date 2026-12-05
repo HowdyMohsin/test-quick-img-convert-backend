@@ -652,7 +652,13 @@ def test_danger_purge_and_export(client):
     headers = csrf_headers(client)
     resp = client.post("/admin/settings/danger/purge", headers=headers)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["jobs_purged"] == 0  # nothing past retention yet
+    # The conftest seed includes exactly ONE job created 25 hours ago
+    # — past the 1-day history_retention_days default — so it purges;
+    # the 6 recent jobs survive (a second purge finds nothing).
+    assert resp.json()["jobs_purged"] == 1, resp.text
+    resp = client.post("/admin/settings/danger/purge", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["jobs_purged"] == 0
     resp = client.get("/admin/settings/danger/export")
     assert resp.status_code == 200
     assert "attachment" in resp.headers["content-type"] or "json" in resp.headers["content-type"]

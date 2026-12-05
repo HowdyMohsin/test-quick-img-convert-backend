@@ -15,11 +15,12 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, File, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,11 +54,14 @@ from .models import (
     Upload,
     User,
 )
+from .notifications import unread_count as notifications_unread_count
+from .pipeline import job_download_url, merge_plan_limits
 from .quotas import (
     ANONYMOUS_DAILY_LIMIT,
     usage_for,
     user_owner_key,
 )
+from .retention import get_history_retention_days
 from .rate_limit import ip_key, rate_limit_or_429
 from .seed import ANONYMOUS_LIMITS
 
@@ -193,6 +197,11 @@ def create_app() -> FastAPI:
 
     # Core routers owned by this agent.
     app.include_router(auth_module.router)
+    from .avatars import admin_router as avatars_admin_router
+    from .avatars import router as avatars_router
+
+    app.include_router(avatars_router)
+    app.include_router(avatars_admin_router)
     from .routers_admin_plans import router as plans_router
 
     app.include_router(plans_router)
@@ -228,6 +237,14 @@ def create_app() -> FastAPI:
 class MePatch(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
     marketing_opt_in: bool | None = None
+    # "Email notifications for conversions and plan updates" toggle
+    # (Notifications tab). Default True; saved in the same call as
+    # marketing_opt_in.
+    email_notifications: bool | None = None
+    # Default avatar key (avatars.key, e.g. "avatar-jpg"); null clears
+    # the avatar entirely (default AND custom upload). Validated
+    # against the avatars table; unknown/inactive keys are rejected.
+    avatar_key: str | None = None
 
 
 class DeleteMeBody(BaseModel):
@@ -257,7 +274,12 @@ def _register_account_routes(app: FastAPI) -> None:
         response.headers["Cache-Control"] = "no-store, private"
         response.headers["Vary"] = "Cookie"
         plan = await db.get(Plan, user.plan) if user.plan != "anonymous" else None
-        limits = dict(plan.limits) if plan else dict(ANONYMOUS_LIMITS)
+        # B3/B13: one source of truth with the converter
+        # (routers_pipeline._plan_limits): seeded PLAN_LIMITS overlaid
+        # with the DB row, nulls ignored — a pro user never falls back
+        # to 25 when the row lacks "daily", and daily: null never 500s.
+        limits = (merge_plan_limits(user.plan, plan.limits)
+                  if plan else dict(ANONYMOUS_LIMITS))
         limit = int(limits.get("daily", 25))
         usage = await usage_for(db, [user_owner_key(user.id)], limit)
         sub = None
@@ -282,6 +304,12 @@ def _register_account_routes(app: FastAPI) -> None:
                     "message": "Your subscription payment is past due. Update your payment details to keep your plan.",
                     "grace_ends_at": row.grace_ends_at.isoformat(),
                 }
+        from sqlalchemy import func as _func
+
+        payments_total = int((await db.execute(
+            select(_func.count()).select_from(PaymentRequest).where(
+                PaymentRequest.user_id == user.id)
+        )).scalar_one() or 0)
         payments_result = await db.execute(
             select(PaymentRequest).where(PaymentRequest.user_id == user.id)
             .order_by(PaymentRequest.created_at.desc()).limit(20)
@@ -294,11 +322,10 @@ def _register_account_routes(app: FastAPI) -> None:
             "receipt_no": p.receipt_no,
             "created_at": p.created_at.isoformat() if p.created_at else None,
         } for p in payments_result.scalars().all()]
-        unread = await db.execute(
-            select(Notification).where(
-                Notification.user_id == user.id, Notification.read.is_(False))
-        )
-        unread_count = len(unread.scalars().all())
+        # B8: COUNT(*) via the helper — never load all rows to count.
+        from . import models as _models_module
+
+        unread_count = await notifications_unread_count(db, _models_module, user.id)
         return {
             "user": auth_module._public_user(user),
             "plan": {"id": user.plan, "limits": limits,
@@ -308,6 +335,10 @@ def _register_account_routes(app: FastAPI) -> None:
             "limits": limits,
             "subscription": sub,
             "payments": payments,
+            # B12: the full history lives at GET /v1/payments/history
+            # (paginated); /v1/me keeps the latest 20 + the total.
+            "payments_total": payments_total,
+            "payments_url": "/v1/payments/history",
             "unread_notifications": unread_count,
             "grace_banner": grace_banner,
         }
@@ -318,12 +349,110 @@ def _register_account_routes(app: FastAPI) -> None:
                        user: User = Depends(get_current_user)):
         session, _ = await get_session_and_user(request, db)
         require_csrf(request, session)
+        # B9: reject a blank display name — a whitespace-only name
+        # used to pass validation and save as "".
         if body.display_name is not None:
+            if not body.display_name.strip():
+                raise api_error(400, "blank_display_name",
+                                "Display name cannot be blank.",
+                                "Enter a display name.")
             user.display_name = body.display_name.strip()
         if body.marketing_opt_in is not None:
             user.marketing_opt_in = body.marketing_opt_in
+        if body.email_notifications is not None:
+            user.email_notifications = body.email_notifications
+        if "avatar_key" in body.model_fields_set:
+            from app.models import Avatar as _Avatar
+
+            if body.avatar_key is None:
+                # Clear the avatar entirely: default AND custom upload
+                # (mutually exclusive — one avatar at a time).
+                if user.avatar_custom_path:
+                    try:
+                        os.remove(user.avatar_custom_path)
+                    except OSError:
+                        pass
+                    user.avatar_custom_path = None
+                user.avatar_key = None
+            else:
+                key = body.avatar_key.strip()
+                row = await db.get(_Avatar, key)
+                if row is None or not row.active:
+                    raise api_error(400, "invalid_avatar",
+                                    "That avatar is not available.",
+                                    "Pick one of the avatars from the list.")
+                # Picking a default clears the custom upload (and its
+                # file) — one avatar at a time.
+                if user.avatar_custom_path:
+                    try:
+                        os.remove(user.avatar_custom_path)
+                    except OSError:
+                        pass
+                    user.avatar_custom_path = None
+                user.avatar_key = key
         await db.commit()
         return {"user": auth_module._public_user(user)}
+
+    @app.post("/v1/me/avatar")
+    async def upload_my_avatar(request: Request, file: UploadFile = File(...),
+                               db: AsyncSession = Depends(get_db),
+                               user: User = Depends(get_current_user)):
+        """Q7: custom avatar upload (multipart image). The frontend
+        uploads the FINAL cropped square image (the user adjusts
+        position/zoom in the picker client-side), so the backend just
+        stores what it receives — but still validates it is an image
+        (PNG/JPEG/WebP, <= 5 MB). A non-square image is stored as-is;
+        the frontend renders it with object-fit cover, centred by
+        default. Uploading a custom avatar clears the default avatar
+        key (mutually exclusive — one avatar at a time)."""
+        from app.avatars import validate_image_file
+
+        session, _ = await get_session_and_user(request, db)
+        require_csrf(request, session)
+        data = await file.read()
+        try:
+            ext, _w, _h = validate_image_file(data)
+        except ValueError as exc:
+            raise api_error(400, "invalid_avatar", str(exc),
+                            "Upload a PNG, JPEG or WebP image.")
+        folder = Path(get_settings().data_dir) / "avatars" / "custom"
+        folder.mkdir(parents=True, exist_ok=True)
+        # One file per user: drop any previous custom file (any ext).
+        for old in folder.glob(f"{user.id}.*"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        dest = folder / f"{user.id}.{ext}"
+        dest.write_bytes(data)
+        os.chmod(dest, 0o600)
+        user.avatar_custom_path = str(dest)
+        user.avatar_key = None
+        await db.commit()
+        return {"user": auth_module._public_user(user),
+                "avatar_url": auth_module.avatar_url_for(user),
+                "avatar_custom": True, "avatar_key": None}
+
+    @app.get("/v1/me/avatar/image")
+    async def my_avatar_image(request: Request,
+                              db: AsyncSession = Depends(get_db),
+                              user: User = Depends(get_current_user)):
+        """Serve the signed-in user's own custom avatar (inline, so
+        <img> renders it). 404 when no custom avatar is set."""
+        if not user.avatar_custom_path:
+            raise api_error(404, "not_found",
+                            "No custom avatar is set.",
+                            "Upload a photo or pick a default avatar.")
+        path = Path(user.avatar_custom_path)
+        if not path.is_file():
+            raise api_error(404, "not_found",
+                            "The custom avatar file is missing.",
+                            "Upload your photo again.")
+        media = {"png": "image/png", "jpg": "image/jpeg",
+                 "webp": "image/webp"}.get(path.suffix.lstrip(".").lower(),
+                                           "application/octet-stream")
+        return FileResponse(path, media_type=media,
+                            headers={"Cache-Control": "private, max-age=86400"})
 
     @app.get("/v1/me/export")
     async def export_me(request: Request, db: AsyncSession = Depends(get_db),
@@ -332,12 +461,24 @@ def _register_account_routes(app: FastAPI) -> None:
             select(Job).where(Job.user_id == user.id)
             .order_by(Job.created_at.desc()).limit(1000)
         )
-        history = [{
-            "id": j.id, "pair_slug": j.pair_slug, "status": j.status,
-            "in_size": j.in_size, "out_size": j.out_size,
-            "created_at": j.created_at.isoformat() if j.created_at else None,
-            "finished_at": j.finished_at.isoformat() if j.finished_at else None,
-        } for j in jobs_result.scalars().all()]
+        # B14: filenames + download links in the exported history.
+        history = []
+        for j in jobs_result.scalars().all():
+            filename = None
+            if j.upload_id:
+                up = await db.get(Upload, j.upload_id)
+                if up is not None:
+                    filename = up.original_filename or up.filename
+            # Signed URL, valid until the job's expires_at (Q3).
+            download_url = job_download_url(j)
+            history.append({
+                "id": j.id, "pair_slug": j.pair_slug, "status": j.status,
+                "filename": filename, "out_name": j.out_name,
+                "download_url": download_url,
+                "in_size": j.in_size, "out_size": j.out_size,
+                "created_at": j.created_at.isoformat() if j.created_at else None,
+                "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+            })
         payments_result = await db.execute(
             select(PaymentRequest).where(PaymentRequest.user_id == user.id)
             .order_by(PaymentRequest.created_at.desc())
@@ -493,8 +634,11 @@ def _register_account_routes(app: FastAPI) -> None:
                 "consent_required": bool(site_settings.get("consent_required", True)),
                 "cmp_configured": bool(site_settings.get("cmp_configured", False)),
             },
-            "google_sign_in_enabled": bool(get_settings().google_client_id),
             "anonymous_daily_limit": ANONYMOUS_DAILY_LIMIT,
+            # History retention in days (admin setting; code default
+            # 1 when unset — the frontend shows it in the retention
+            # note on the account page).
+            "history_retention_days": await get_history_retention_days(db),
         }
 
     @app.post("/v1/contact")

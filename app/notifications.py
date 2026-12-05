@@ -49,6 +49,16 @@ async def unread_count(db, models, user_id: str) -> int:
     )).scalar_one() or 0)
 
 
+async def count_notifications(db, models, user_id: str,
+                              unread_only: bool = False) -> int:
+    """Total notifications for pagination (COUNT(*), never len())."""
+    query = select(func.count()).select_from(models.Notification).where(
+        models.Notification.user_id == user_id)
+    if unread_only:
+        query = query.where(models.Notification.read.is_(False))
+    return int((await db.execute(query)).scalar_one() or 0)
+
+
 async def mark_read(db, models, user_id: str, notification_id: str) -> bool:
     note = (await db.execute(
         select(models.Notification).where(

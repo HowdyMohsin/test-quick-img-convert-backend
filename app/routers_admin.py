@@ -110,7 +110,7 @@ _imported = _try_models(
     "PairHealth", "AdEvent", "AdRevenue", "SiteSetting", "EmailTemplate",
     "EmailTemplateVersion",
     "Plan", "AuditLog",
-    "Notification", "Upload", "AuthIdentity", "EmailToken", "EmailOtp",
+    "Notification", "Upload", "EmailToken", "EmailOtp",
 )
 
 if _imported is not None:
@@ -132,7 +132,6 @@ if _imported is not None:
     AuditLog = _imported["AuditLog"]
     Notification = _imported["Notification"]
     Upload = _imported["Upload"]
-    AuthIdentity = _imported["AuthIdentity"]
     EmailToken = _imported["EmailToken"]
     EmailOtp = _imported["EmailOtp"]
     Base = _Base  # no fallback tables to create
@@ -185,15 +184,6 @@ else:  # pragma: no cover - core models not present yet
         owner_key: Mapped[str] = mapped_column(String(255), nullable=False)
         filename: Mapped[str] = mapped_column(String(255), nullable=False)
         path: Mapped[str] = mapped_column(Text, nullable=False)
-        created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-
-    class AuthIdentity(Base):
-        __tablename__ = "auth_identities"
-        id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_default)
-        user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
-        provider: Mapped[str] = mapped_column(String(50), nullable=False)
-        subject: Mapped[str] = mapped_column(String(255), nullable=False)
-        email: Mapped[str] = mapped_column(String(255), nullable=False)
         created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     class EmailToken(Base):
@@ -1255,7 +1245,7 @@ async def delete_user(
     ).scalars().all()
     for n in notifications:
         await db.delete(n)
-    for model in (AuthIdentity, EmailToken, EmailOtp):
+    for model in (EmailToken, EmailOtp):
         rows = (
             await db.execute(select(model).where(model.user_id == user.id))
         ).scalars().all()
@@ -1544,9 +1534,17 @@ LEGAL_SETTING_KEYS = ("legal_privacy", "legal_terms", "legal_owner_name",
                       "legal_contact_email", "legal_address", "legal_governing_law")
 
 LIMITS_SETTING_KEYS = (
-    "retention_hours", "upload_rate_per_min", "convert_rate_per_min",
+    "retention_hours", "history_retention_days",
+    "upload_rate_per_min", "convert_rate_per_min",
     "max_upload_mb", "max_batch_files",
 )
+
+# History retention (owner order 2026-12-05 04:29): admin setting in
+# DAYS. Code default 1 day when unset; valid range 1-90. The live
+# value (7) is set manually in the database / admin panel — NEVER in
+# the code. See app.retention.
+HISTORY_RETENTION_MIN_DAYS = 1
+HISTORY_RETENTION_MAX_DAYS = 90
 
 EMAIL_PLACEHOLDERS = ("name", "plan", "reference", "amount", "reason", "date", "link", "code", "new_email", "receipt_no", "old_email", "expiry_minutes", "site_url")
 
@@ -1627,6 +1625,7 @@ class LegalSettingsBody(BaseModel):
 
 class LimitsSettingsBody(BaseModel):
     retention_hours: Optional[int] = None
+    history_retention_days: Optional[int] = None
     upload_rate_per_min: Optional[int] = None
     convert_rate_per_min: Optional[int] = None
     max_upload_mb: Optional[int] = None
@@ -1682,6 +1681,7 @@ class AllSettingsBody(BaseModel):
     maintenance_mode: Optional[bool] = None
     admin_ip_allowlist: Optional[list] = None
     retention_hours: Optional[int] = None
+    history_retention_days: Optional[int] = None
     upload_rate_per_min: Optional[int] = None
     convert_rate_per_min: Optional[int] = None
     max_upload_mb: Optional[int] = None
@@ -1717,6 +1717,13 @@ async def _all_settings(db: AsyncSession) -> dict:
         values["maintenance_mode"] = False
     if values.get("retention_hours") is None:
         values["retention_hours"] = int(os.environ.get("RETENTION_HOURS", "24"))
+    # History retention: the stored days value, else the code default
+    # of 1 day (app.retention). An unreadable/out-of-range stored
+    # value also yields 1 — never a 500, never a hardcoded 7.
+    from app.retention import retention_days_from_value
+
+    values["history_retention_days"] = retention_days_from_value(
+        values.get("history_retention_days"))
     # Aliases the admin pages read.
     values["quota_timezone"] = values.get("quota_tz")
     values["max_batch"] = values.get("max_batch_files")
@@ -1780,6 +1787,14 @@ async def patch_all_settings(
         if key in data and data[key] is not None and data[key] < 0:
             raise admin_error(422, "invalid_setting", f"{key} cannot be negative.",
                               "Enter zero or a positive number.")
+    if ("history_retention_days" in data
+            and data["history_retention_days"] is not None
+            and not (HISTORY_RETENTION_MIN_DAYS
+                     <= data["history_retention_days"]
+                     <= HISTORY_RETENTION_MAX_DAYS)):
+        raise admin_error(400, "invalid_setting",
+                          "history_retention_days must be between 1 and 90 days.",
+                          "Enter a number of days from 1 to 90.")
     if "site_url" in data and not (data.get("site_url") or "").strip():
         # Clearing the field means "use the environment default": drop
         # the row so the SITE_URL fallback applies instead of persisting
@@ -2281,6 +2296,13 @@ async def get_limits_settings(
         values[key] = await _get_setting(db, key)
     if values.get("retention_hours") is None:
         values["retention_hours"] = int(os.environ.get("RETENTION_HOURS", "24"))
+    # History retention: the stored days value, else the code default
+    # of 1 day (app.retention). An unreadable/out-of-range stored
+    # value also yields 1 — never a 500, never a hardcoded 7.
+    from app.retention import retention_days_from_value
+
+    values["history_retention_days"] = retention_days_from_value(
+        values.get("history_retention_days"))
     return values
 
 
@@ -2295,9 +2317,21 @@ async def patch_limits_settings(
     before = {k: await _get_setting(db, k) for k in LIMITS_SETTING_KEYS}
     data = body.model_dump(exclude_unset=True)
     for key, value in data.items():
+        # history_retention_days has its own 1-90 check below (400);
+        # it must not trip the generic "cannot be negative" 422.
+        if key == "history_retention_days":
+            continue
         if value is not None and value < 0:
             raise admin_error(422, "invalid_setting", f"{key} cannot be negative.",
                               "Enter zero or a positive number.")
+    if ("history_retention_days" in data
+            and data["history_retention_days"] is not None
+            and not (HISTORY_RETENTION_MIN_DAYS
+                     <= data["history_retention_days"]
+                     <= HISTORY_RETENTION_MAX_DAYS)):
+        raise admin_error(400, "invalid_setting",
+                          "history_retention_days must be between 1 and 90 days.",
+                          "Enter a number of days from 1 to 90.")
     for key, value in data.items():
         await _set_setting(db, key, value)
     after = {k: await _get_setting(db, k) for k in LIMITS_SETTING_KEYS}
@@ -2319,12 +2353,15 @@ async def danger_purge(
     Uploads and output files are deleted by the worker retention job; this
     endpoint purges the matching database rows.
     """
-    retention_hours = await _get_setting(db, "retention_hours")
-    if retention_hours is None:
-        retention_hours = int(os.environ.get("RETENTION_HOURS", "24"))
-    cutoff = _utcnow() - timedelta(hours=int(retention_hours))
+    # Retention is the history_retention_days setting (code default 1
+    # day): purge jobs created before the cutoff, not merely past their
+    # per-file expires_at marker.
+    from app.retention import get_history_retention_days
+
+    retention_days = await get_history_retention_days(db)
+    cutoff = _utcnow() - timedelta(days=retention_days)
     expired_jobs = (
-        await db.execute(select(Job).where(Job.expires_at.is_not(None), Job.expires_at < cutoff))
+        await db.execute(select(Job).where(Job.created_at < cutoff))
     ).scalars().all()
     for job in expired_jobs:
         await db.delete(job)

@@ -137,15 +137,20 @@ def test_convert_png_to_jpg_end_to_end(app_and_client, worker):
     assert out.exists() and out.stat().st_mode & 0o777 == 0o600
     # Output is a real JPEG.
     assert out.read_bytes()[:2] == b"\xff\xd8"
-    # Download with the signed URL from the job listing.
+    # Download with the signed URL from the job listing. Q3: the URL
+    # serves INLINE by default (preview-friendly); ?download=1 forces
+    # an attachment download.
     listing = client.get(f"/v1/jobs?ids={job_id}").json()["jobs"][0]
     url = listing["download_url"]
     assert url is not None
     dl = client.get(url)
     assert dl.status_code == 200
-    assert dl.headers["content-disposition"].startswith("attachment")
+    assert dl.headers["content-disposition"].startswith("inline")
     assert dl.headers["x-content-type-options"] == "nosniff"
     assert dl.content[:2] == b"\xff\xd8"
+    dl2 = client.get(url + "&download=1")
+    assert dl2.status_code == 200
+    assert dl2.headers["content-disposition"].startswith("attachment")
 
 
 def test_convert_allowed_for_anonymous_under_quota(app_and_client, worker):

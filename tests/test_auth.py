@@ -638,11 +638,13 @@ def test_sessions_list_and_revoke(env_client):
     assert other.get("/v1/me").status_code == 401
 
 
-def test_google_signin_not_configured(env_client):
+def test_google_signin_removed(env_client):
+    # Google sign-in was removed completely (owner order 2026-12-05):
+    # the route no longer exists — 404, not the old 503
+    # google_not_configured. Email/password auth is unaffected.
     c = env_client
     r = post(c, "/v1/auth/google", {"id_token": "fake"})
-    assert r.status_code == 503
-    assert r.json()["error"]["code"] == "google_not_configured"
+    assert r.status_code == 404, r.text
 
 
 # ---------------------------------------------------------------- export / delete

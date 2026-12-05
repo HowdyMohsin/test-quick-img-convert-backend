@@ -349,12 +349,18 @@ async def cancel_payment(body: CancelBody, user=Depends(get_current_user),
 
 # ---------------------------------------------------------------- history
 @router.get("/history")
-async def payment_history(user=Depends(get_current_user), db=Depends(get_db)):
+async def payment_history(user=Depends(get_current_user), db=Depends(get_db),
+                          limit: int = 100, offset: int = 0):
+    """B12: paginated (limit/offset, clamped) with totals — /v1/me
+    links here for the full payments history instead of its capped 20."""
+    limit = min(100, max(1, limit))
+    offset = max(0, offset)
     models = _models()
     requests = (await db.execute(
         select(models.PaymentRequest).where(
             models.PaymentRequest.user_id == user.id
-        ).order_by(models.PaymentRequest.created_at.desc()).limit(100)
+        ).order_by(models.PaymentRequest.created_at.desc())
+        .limit(limit).offset(offset)
     )).scalars().all()
     subs = (await db.execute(
         select(models.Subscription).where(
@@ -396,7 +402,19 @@ async def payment_history(user=Depends(get_current_user), db=Depends(get_db)):
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
         } for r in requests if r.status == "approved"],
+        "total": await _count_payment_requests(db, models, user.id),
+        "limit": limit,
+        "offset": offset,
     }
+
+
+async def _count_payment_requests(db, models, user_id: str) -> int:
+    from sqlalchemy import func as _func
+
+    return int((await db.execute(
+        select(_func.count()).select_from(models.PaymentRequest).where(
+            models.PaymentRequest.user_id == user_id)
+    )).scalar_one() or 0)
 
 
 # ---------------------------------------------------------------- receipt

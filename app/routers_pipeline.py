@@ -54,7 +54,6 @@ from .pipeline import (
     DbStore,
     MemoryStore,
     PipelineError,
-    build_download_token,
     cancel_job,
     create_conversion,
     create_upload,
@@ -64,6 +63,7 @@ from .pipeline import (
     get_data_dir,
     get_default_store,
     get_jobs,
+    job_download_url,
     list_history,
     zip_batch,
 )
@@ -125,9 +125,12 @@ async def _plan_limits(db: AsyncSession | None, plan_id: str) -> dict:
     try:
         row = await db.get(Plan, plan_id)
         if row is not None and isinstance(row.limits, dict) and row.limits:
-            merged = dict(limits)
-            merged.update(row.limits)
-            return merged
+            # B13: null values in the stored JSON must not override the
+            # seeded defaults — use the shared merge (one source of
+            # truth with /v1/me).
+            from .pipeline import merge_plan_limits
+
+            return merge_plan_limits(plan_id, row.limits)
     except Exception:  # noqa: BLE001 - fall back to seeded limits
         pass
     return limits
@@ -146,8 +149,10 @@ async def _anonymous_limits(db: AsyncSession | None) -> dict:
         if isinstance(value, dict) and "limits" in value and isinstance(value["limits"], dict):
             value = value["limits"]
         if isinstance(value, dict) and value:
+            # B13: null values in the stored JSON must not override the
+            # seeded defaults (a null daily would 500 downstream).
             merged = dict(limits)
-            merged.update(value)
+            merged.update({k: v for k, v in value.items() if v is not None})
             return merged
     except Exception:  # noqa: BLE001 - fall back to seeded limits
         pass
@@ -339,9 +344,8 @@ async def convert(request: Request, body: ConvertBody,
     except PipelineError as exc:
         return error_response(exc)
     result = job.to_dict()
-    result["download_url"] = (
-        f"/v1/jobs/{job.id}/download?token={build_download_token(job.id)}"
-        if job.status == "done" else None)
+    result["download_url"] = job_download_url(job)
+    result["preview_url"] = result["download_url"]
     return result
 
 
@@ -357,9 +361,8 @@ async def list_jobs_endpoint(request: Request, ids: str | None = None,
     out = []
     for job in jobs:
         data = job.to_dict()
-        data["download_url"] = (
-            f"/v1/jobs/{job.id}/download?token={build_download_token(job.id)}"
-            if job.status == "done" else None)
+        data["download_url"] = job_download_url(job)
+        data["preview_url"] = data["download_url"]
         out.append(data)
     return {"jobs": out}
 
@@ -392,7 +395,14 @@ async def zip_jobs_endpoint(request: Request, body: ZipBody,
 
 @router.get("/jobs/{job_id}/download")
 async def download_job(request: Request, job_id: str, token: str | None = None,
+                       download: int = 0,
                        owner: dict = Depends(_resolve_owner)):
+    """Q3: one URL serves BOTH preview and download. By default the
+    file is served INLINE (Content-Disposition: inline, real media
+    type) so the frontend's eye icon can preview it in an <img> or
+    modal; the frontend triggers the actual download client-side.
+    ``?download=1`` forces Content-Disposition: attachment for a
+    direct download. Expiry is enforced in download_path_for_job."""
     store = get_store(request)
     try:
         path, filename = download_path_for_job(store, job_id, token,
@@ -400,10 +410,15 @@ async def download_job(request: Request, job_id: str, token: str | None = None,
     except PipelineError as exc:
         return error_response(exc)
     media_type, _ = mimetypes.guess_type(filename)
+    if download:
+        return FileResponse(
+            path, media_type=media_type or "application/octet-stream",
+            filename=filename,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                     "X-Content-Type-Options": "nosniff"})
     return FileResponse(
         path, media_type=media_type or "application/octet-stream",
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"',
+        headers={"Content-Disposition": "inline",
                  "X-Content-Type-Options": "nosniff"})
 
 
@@ -497,14 +512,54 @@ async def editor_file_endpoint(request: Request, upload_id: str,
 
 @router.get("/history")
 async def history_endpoint(request: Request, response: Response, page: int = 1, page_size: int = 20,
-                           owner: dict = Depends(_resolve_owner)):
+                           days: int | None = None,
+                           owner: dict = Depends(_resolve_owner),
+                           db: AsyncSession | None = Depends(_optional_db)):
     # Per-user data resolved from the session cookie: never let a cache
     # serve one account's history to another browser.
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Vary"] = "Cookie"
     store = get_store(request)
-    return list_history(store, owner["owner_key"], days=90, page=max(1, page),
-                        page_size=min(100, max(1, page_size)))
+    # The frontend sends days=30 for its filter — honour the param
+    # (clamped 1-90). When absent, the window is the effective
+    # history_retention_days setting (code default 1 day).
+    if days is None:
+        if db is not None:
+            from app.retention import get_history_retention_days
+
+            days = await get_history_retention_days(db)
+        else:
+            days = 1
+    days = min(90, max(1, days))
+    result = list_history(store, owner["owner_key"], days=days, page=max(1, page),
+                          page_size=min(100, max(1, page_size)))
+    # B2/B5/B6/Q3: every history item carries a WORKING download_url
+    # (signed, valid until the job's expires_at) and the same URL as
+    # preview_url for the eye icon, plus the original input filename —
+    # and NO internal fields (out_path / settings / quota_keys leak).
+    for item in result["jobs"]:
+        item.pop("out_path", None)
+        item.pop("settings", None)
+        item.pop("quota_keys", None)
+        item["download_url"] = None
+        item["preview_url"] = None
+        item["filename"] = None
+        try:
+            job = store.get_job(item["id"])
+        except Exception:  # noqa: BLE001 - a missing job just has no links
+            job = None
+        if job is not None:
+            url = job_download_url(job)
+            item["download_url"] = url
+            item["preview_url"] = url
+            try:
+                upload = store.get_upload(job.upload_id) if job.upload_id else None
+            except Exception:  # noqa: BLE001 - no upload, no filename
+                upload = None
+            if upload is not None:
+                item["filename"] = (
+                    upload.original_filename or upload.filename)
+    return result
 
 
 @router.get("/samples/{format_slug}")

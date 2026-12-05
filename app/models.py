@@ -32,6 +32,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text as sa_text,
     types,
 )
 from sqlalchemy.dialects.postgresql import CITEXT as PG_CITEXT
@@ -92,29 +93,101 @@ class User(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     email: Mapped[str] = mapped_column(CIText(255), unique=True, nullable=False)
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    password_hash: Mapped[str | None] = mapped_column(Text)  # nullable: Google-only
+    password_hash: Mapped[str | None] = mapped_column(Text)  # nullable only on soft-deleted (anonymized) rows; every live user has a password (Google sign-in removed 2026-12-05)
     display_name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     plan: Mapped[str] = mapped_column(String(50), nullable=False, default="free")
+    # Chosen default avatar (avatars.key, e.g. "avatar-jpg"); NULL = no
+    # choice. No FK to avatars.key on purpose: deleting/deactivating an
+    # avatar must never delete users or break their profile — a stale
+    # key still renders (via the /v1/avatars/{key}/image route's
+    # fallback) and the user can pick another avatar.
+    avatar_key: Mapped[str | None] = mapped_column(String(100))
+    # Custom avatar upload (Q7): local-volume file path for the image
+    # the user uploaded themselves (POST /v1/me/avatar). Mutually
+    # exclusive with avatar_key — setting one clears the other, so
+    # exactly one avatar is active at a time (or none).
+    avatar_custom_path: Mapped[str | None] = mapped_column(Text)
+    # TOTP 2FA (RFC 6238): the base32 secret, encrypted with AES-GCM
+    # (key derived from APP_SECRET, see app.two_factor). Set at setup,
+    # only honoured once totp_enabled is True.
+    totp_secret: Mapped[str | None] = mapped_column(Text)
+    totp_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False,
+        server_default=sa_text("false"))
     banned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ban_reason: Mapped[str | None] = mapped_column(Text)
     marketing_opt_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # "Email notifications for conversions and plan updates" toggle
+    # (Notifications tab, owner order 2026-12-05 04:56 — moved there
+    # from Settings → Preferences). Default TRUE: a new account gets
+    # conversion/plan emails unless it opts out. Distinct from
+    # marketing_opt_in (marketing emails; transactional emails are
+    # always on). Server default, like totp_enabled, so raw-SQL
+    # inserts and the migration fill existing rows with TRUE.
+    email_notifications: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True,
+        server_default=sa_text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class AuthIdentity(Base):
-    __tablename__ = "auth_identities"
+class Avatar(Base):
+    """Default avatars (account page, admin-managed).
+
+    Illustrated file formats (owner order 2026-12-05 04:28, HEIC
+    replacing ICO 04:45): the 10 defaults are avatar-jpg, avatar-png,
+    avatar-webp, avatar-gif, avatar-pdf, avatar-svg, avatar-bmp,
+    avatar-tiff, avatar-avif, avatar-heic. The image files (1024x1024
+    PNG, 1:1) are uploaded through the admin, never created by the
+    backend — seeded rows carry a placeholder image_url (the
+    /v1/avatars/{key}/image serve route) until the admin uploads the
+    real file. ``image_url`` is the public URL the frontend renders;
+    ``storage_path`` is the local-volume file (data_dir/avatars/...)
+    when an upload exists. Exactly one row should have ``is_default``
+    True (the admin's "Set as default" action); when none is set,
+    readers fall back to the first active avatar by ``sort``.
+
+    AVATAR vs PROFILE IMAGE (owner order 04:46): this table holds
+    ONLY the admin-added defaults. A user's own custom upload
+    (POST /v1/me/avatar) is stored in ``users.avatar_custom_path``
+    and NEVER enters this table.
+    """
+    __tablename__ = "avatars"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    label: Mapped[str] = mapped_column(String(100), nullable=False)
+    image_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    storage_path: Mapped[str | None] = mapped_column(Text)
+    sort: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa_text("0"))
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True,
+        server_default=sa_text("true"))
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False,
+        server_default=sa_text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class UserRecoveryCode(Base):
+    """Single-use 2FA recovery codes (3 per user).
+
+    Only the SHA-256 hash is stored (like passwords); the plaintext
+    is returned once at enable/regenerate time and never stored. A
+    code is consumed by setting ``used_at`` — a used code never works
+    again. Regenerating deletes all of the user's codes first.
+    """
+    __tablename__ = "user_recovery_codes"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
-    provider: Mapped[str] = mapped_column(String(50), nullable=False)  # google
-    subject: Mapped[str] = mapped_column(String(255), nullable=False)
-    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
-    __table_args__ = (UniqueConstraint("provider", "subject", name="uq_auth_identities_provider_subject"),)
+    __table_args__ = (Index("ix_user_recovery_codes_user_id", "user_id"),)
 
 
 class Session(Base):
@@ -252,6 +325,8 @@ class Subscription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
+    __table_args__ = (Index("ix_subscriptions_user_id", "user_id"),)
+
 
 class PaymentProvider(Base):
     __tablename__ = "payment_providers"
@@ -290,6 +365,7 @@ class PaymentRequest(Base):
 
     __table_args__ = (
         UniqueConstraint("provider_key", "reference", name="uq_payment_requests_provider_reference"),
+        Index("ix_payment_requests_user_id_created_at", "user_id", "created_at"),
     )
 
 
@@ -320,6 +396,8 @@ class Upload(Base):
     path: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_uploads_owner_key", "owner_key"),)
 
 
 class Job(Base):
@@ -357,6 +435,13 @@ class Job(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # D1 (account-page hot paths): history lists by owner/user + date,
+    # admin usage counts by user + date.
+    __table_args__ = (
+        Index("ix_jobs_owner_key_created_at", "owner_key", "created_at"),
+        Index("ix_jobs_user_id_created_at", "user_id", "created_at"),
+    )
 
 
 class PairHealth(Base):
@@ -456,6 +541,11 @@ class Notification(Base):
     href: Mapped[str | None] = mapped_column(String(255))
     read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("ix_notifications_user_id_created_at", "user_id", "created_at"),
+        Index("ix_notifications_user_id_read", "user_id", "read"),
+    )
 
 
 class EmailTemplate(Base):

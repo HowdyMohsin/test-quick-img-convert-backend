@@ -67,6 +67,23 @@ PLAN_LIMITS = {
             "compress_toggle": True, "ai_data_remover": True},
 }
 
+def merge_plan_limits(plan_id: str, db_limits: dict | None) -> dict:
+    """Effective limits for a plan: seeded defaults overlaid with the
+    DB row's limits JSON.
+
+    ONE source of truth for the daily-limit fallback (B3/B13): a
+    ``daily: null`` (or any null) in the stored JSON must NOT override
+    the seeded default — null means "not set", so the plan keeps its
+    seeded daily limit (free 25, basic 100, pro 2000) instead of
+    500ing on int(None) or hard-defaulting to 25 for a pro user.
+    A missing ``daily`` key likewise keeps the seeded value.
+    """
+    limits = dict(PLAN_LIMITS.get(plan_id, PLAN_LIMITS["free"]))
+    if isinstance(db_limits, dict):
+        limits.update({k: v for k, v in db_limits.items() if v is not None})
+    return limits
+
+
 CATEGORY_LIMIT_KEY = {"Images": "img_mb", "Camera RAW": "img_mb",
                       "Audio": "aud_mb", "Video": "vid_mb",
                       "Documents and vector": "img_mb"}
@@ -545,13 +562,27 @@ class DbStore:
 
     def list_history(self, owner_key: str, days: int, page: int,
                      page_size: int) -> tuple[list[JobRecord], int]:
+        """D2: a real ORDER BY created_at DESC LIMIT/OFFSET query —
+        never load all jobs into Python. ``days`` is the retention
+        window (history_retention_days setting); rows older than the
+        cutoff are excluded by the query itself."""
+        from sqlalchemy import func as _func
+
+        m = self._models
         cutoff = _now() - timedelta(days=days)
-        jobs = [j for j in self.list_jobs(owner_key)
-                if _ensure_aware_db(j.created_at) >= cutoff]
-        jobs.sort(key=lambda j: j.created_at, reverse=True)
-        total = len(jobs)
-        start = (page - 1) * page_size
-        return jobs[start:start + page_size], total
+        with self._session() as s:
+            total = int(s.query(_func.count()).select_from(m.Job).filter(
+                m.Job.owner_key == owner_key,
+                m.Job.created_at >= cutoff,
+            ).scalar() or 0)
+            rows = (s.query(m.Job)
+                    .filter(m.Job.owner_key == owner_key,
+                            m.Job.created_at >= cutoff)
+                    .order_by(m.Job.created_at.desc())
+                    .limit(page_size)
+                    .offset((page - 1) * page_size)
+                    .all())
+            return [self._job_to_record(r) for r in rows], total
 
     # -- quota (quotas table, shared with app.quotas) ---------------------------
     def quota_used(self, owner_key: str, day: str) -> int:
@@ -759,6 +790,29 @@ def _validate_upload(plan: str, detected: str | None, size: int) -> dict:
     return fmt
 
 
+def retention_hours_for_store(store) -> int:
+    """Retention hours for NEW records: the ``history_retention_days``
+    admin setting (a DbStore reads it from its own engine) else the
+    ``RETENTION_HOURS`` fallback (24h). A job's ``expires_at`` — which
+    the download gate enforces (Q3) — therefore spans the configured
+    retention window (7 days live), not a hardcoded 24 hours, and the
+    signed download URL stays valid for the file's whole lifetime.
+    Never raises: any failure yields the fallback."""
+    try:
+        from .retention import get_history_retention_days_sync
+
+        engine = getattr(store, "_engine", None)
+        if engine is not None:
+            return get_history_retention_days_sync(engine) * 24
+    except Exception:  # noqa: BLE001 - unreadable setting means fallback
+        pass
+    return RETENTION_HOURS
+
+
+def _new_expires_at(store) -> datetime:
+    return _now() + timedelta(hours=retention_hours_for_store(store))
+
+
 def create_upload(store, owner_key: str, plan: str, filename: str,
                   data: bytes, data_dir: Path | None = None) -> UploadRecord:
     data_dir = data_dir or get_data_dir()
@@ -769,6 +823,7 @@ def create_upload(store, owner_key: str, plan: str, filename: str,
         id=_new_id(), owner_key=owner_key, filename=safe_name,
         original_filename=filename[:200], size=len(data),
         detected_format=detected, category=fmt["category"], path="",
+        expires_at=_new_expires_at(store),
     )
     path = _store_file(data_dir, "uploads", record.id, safe_name, data)
     record.path = str(path)
@@ -800,6 +855,7 @@ def create_upload_from_path(store, owner_key: str, plan: str, filename: str,
         id=_new_id(), owner_key=owner_key, filename=safe_name,
         original_filename=filename[:200], size=size,
         detected_format=detected, category=fmt["category"], path="",
+        expires_at=_new_expires_at(store),
     )
     folder = data_dir / "uploads" / record.id
     folder.mkdir(parents=True, exist_ok=True)
@@ -967,6 +1023,7 @@ def create_conversion(store, owner_key: str, plan: str, upload_id: str,
         from_slug=pair["from"], to_slug=pair["to"], category=pair["category"],
         route=pair["route"], settings=merged, plan=plan, in_size=upload.size,
         out_name=out_name, quota_keys=keys,
+        expires_at=_new_expires_at(store),
     )
     store.save_job(job)
     return job
@@ -1047,15 +1104,52 @@ def verify_download_token(token: str) -> str | None:
         return None
 
 
+def job_download_url(job: JobRecord) -> str | None:
+    """Working download URL for one history/job row (Q3/B2).
+
+    A signed URL (the existing HMAC mechanism) whose token lives
+    exactly as long as the file does: it expires at the job's
+    ``expires_at``, never beyond it. Returns None unless the job is
+    done and has an output. The same URL serves inline preview too
+    (see GET /v1/jobs/{id}/download).
+    """
+    if job.status != "done" or not job.out_path:
+        return None
+    expires_at = job.expires_at
+    if expires_at is not None:
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        seconds = int((expires_at - _now()).total_seconds())
+    else:
+        seconds = 3600
+    seconds = max(60, seconds)
+    return f"/v1/jobs/{job.id}/download?token={build_download_token(job.id, seconds)}"
+
+
 def download_path_for_job(store, job_id: str, token: str | None,
                           owner_key: str | None = None) -> tuple[Path, str]:
     """Authorize a download: a valid signed token, or the owning user.
-    Returns (path, download filename)."""
+    Returns (path, download filename).
+
+    Q3: expiry is ENFORCED here (the single choke point for the
+    download route): past the job's ``expires_at`` the URL stops
+    working with a 404 "download expired", even if the token itself
+    is still valid and even if the file is still on disk.
+    """
     job = store.get_job(job_id)
     if job is None or job.status != "done" or not job.out_path:
         raise PipelineError("not_found", "Download is not available.",
-                            "The file may have expired (files delete after 24 hours).",
+                            "The file may have expired (files are kept for the history retention period, then deleted).",
                             status=404)
+    expires_at = job.expires_at
+    if expires_at is not None:
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= _now():
+            raise PipelineError(
+                "not_found", "This download has expired.",
+                "Files are kept for the history retention period, then deleted.",
+                status=404)
     authorized = False
     if token and verify_download_token(token) == job_id:
         authorized = True
@@ -1067,7 +1161,7 @@ def download_path_for_job(store, job_id: str, token: str | None,
     path = Path(job.out_path)
     if not path.exists():
         raise PipelineError("not_found", "The file has expired.",
-                            "Files are deleted 24 hours after conversion.",
+                            "Files are kept for the history retention period, then deleted.",
                             status=404)
     return path, job.out_name or path.name
 
@@ -1098,8 +1192,10 @@ def zip_batch(store, owner_key: str, job_ids: list[str],
 
 
 # --- history / retention -----------------------------------------------------
-def list_history(store, owner_key: str, days: int = 90, page: int = 1,
+def list_history(store, owner_key: str, days: int = 1, page: int = 1,
                  page_size: int = 20) -> dict:
+    """History window in days; the caller passes the effective
+    history_retention_days setting (code default 1 day)."""
     jobs, total = store.list_history(owner_key, days, page, page_size)
     return {"jobs": [j.to_dict() for j in jobs], "total": total,
             "page": page, "page_size": page_size,

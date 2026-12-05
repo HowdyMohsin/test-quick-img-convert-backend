@@ -1,6 +1,6 @@
 """First-party authentication (v5 section 8). Own system, own database.
 
-Flows: register, login, logout, Google OIDC, forgot/reset password,
+Flows: register, login, logout, forgot/reset password,
 verify email (+ resend), change password, change email, session list /
 revoke, all behind the ``qic_session`` cookie (random 256-bit token,
 only its SHA-256 hash stored) and a CSRF token bound to the session.
@@ -18,6 +18,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,8 +44,19 @@ from .deps import (
     require_csrf,
 )
 from .models import (
-    AuthIdentity, EmailOtp, EmailToken, Job, Notification, PaymentRequest,
-    Session, SiteSetting, Subscription, User,
+    EmailOtp, EmailToken, Job, Notification, PaymentRequest,
+    Session, SiteSetting, Subscription, User, UserRecoveryCode,
+)
+from .two_factor import (
+    create_pending_token,
+    decrypt_totp_secret,
+    encrypt_totp_secret,
+    generate_recovery_codes,
+    generate_totp_secret,
+    hash_recovery_code,
+    otpauth_url,
+    verify_pending_token,
+    verify_totp_code,
 )
 from .pipeline import get_default_store, reassign_owner
 from .quotas import device_owner_key, get_or_create_device_id, user_owner_key
@@ -98,7 +110,7 @@ async def _delete_unverified_user(db: AsyncSession, user: User) -> None:
     nullable); uploads are keyed by ``owner_key`` (no FK) and are
     left alone. Does NOT commit — the caller commits."""
     for model in (EmailOtp, EmailToken, Session, Notification,
-                  AuthIdentity, Subscription, PaymentRequest):
+                  Subscription, PaymentRequest):
         await db.execute(delete(model).where(model.user_id == user.id))
     await db.execute(
         update(Job).where(Job.user_id == user.id).values(user_id=None))
@@ -524,11 +536,6 @@ class LoginBody(BaseModel):
     remember_me: bool = False
 
 
-class GoogleBody(BaseModel):
-    id_token: str
-    remember_me: bool = False
-
-
 class ForgotBody(BaseModel):
     email: str
 
@@ -641,12 +648,9 @@ async def register(
     # are NOT adopted here — sign-in happens at POST /v1/auth/verify-otp,
     # which creates the session and adopts the uploads. (remember_me
     # is therefore honoured at verify-otp, not here.)
-    await add_notification(
-        db, user.id, "welcome",
-        "Welcome to Quick IMG Convert",
-        "Your account is ready. You get 25 free conversions every day.",
-        href="/account",
-    )
+    # B11: NO welcome notification here — the row is unverified (not a
+    # user yet). It is created once, at first verification
+    # (verify_otp / verify_email), when the account becomes usable.
     # Email verification is ON in the code (owner order 2026-12-04):
     # the OTP code email is the only verification mail sent on
     # register — the account is created via OTP only (owner order
@@ -679,7 +683,20 @@ async def register(
     }
 
 
+def avatar_url_for(user: User) -> str | None:
+    """Current avatar URL for a user (Q7): the custom upload wins
+    when one exists, else the chosen default avatar's serve URL,
+    else None. ``avatar_key`` and ``avatar_custom_path`` are mutually
+    exclusive — exactly one is set at a time — so this never has to
+    guess which one is active."""
+    if getattr(user, "avatar_custom_path", None):
+        return "/v1/me/avatar/image"
+    avatar_key = getattr(user, "avatar_key", None)
+    return f"/v1/avatars/{avatar_key}/image" if avatar_key else None
+
+
 def _public_user(user: User) -> dict:
+    avatar_key = getattr(user, "avatar_key", None)
     return {
         "id": user.id,
         "email": user.email,
@@ -690,6 +707,17 @@ def _public_user(user: User) -> dict:
         "email_verified_at": user.email_verified_at.isoformat() if user.email_verified_at else None,
         "banned": user.banned,
         "created_at": user.created_at.isoformat() if user.created_at else None,
+        # Avatar: the chosen default avatar's key + the current
+        # avatar URL (custom upload, else default, else None).
+        "avatar_key": avatar_key,
+        "avatar_custom": bool(getattr(user, "avatar_custom_path", None)),
+        "avatar_url": avatar_url_for(user),
+        "two_factor_enabled": bool(getattr(user, "totp_enabled", False)),
+        # Notification preferences (Notifications tab): marketing
+        # emails, and conversion/plan-update emails (default True).
+        "marketing_opt_in": bool(getattr(user, "marketing_opt_in", False)),
+        "email_notifications": bool(getattr(
+            user, "email_notifications", True)),
     }
 
 
@@ -742,6 +770,24 @@ async def login(
                         f"Please verify your email first. We sent a {length}-digit code to your email.",
                         f"Enter the {length}-digit code from your email.",
                         extra={"code_length": length})
+    # 2FA gate (owner order 2026-12-05 04:49, strict TOTP +
+    # recovery-codes only): a correct password alone does NOT sign
+    # the user in when TOTP is enabled — no session, no cookie, and
+    # NO email OTP is sent or verified at login. Return 401 with the
+    # short-lived two_factor_token; the login completes at POST
+    # /v1/auth/2fa/login {two_factor_token, code}, where the code is
+    # EITHER a TOTP code OR a recovery code. Accounts without 2FA are
+    # unaffected — the login below is unchanged.
+    if user.totp_enabled:
+        return JSONResponse(status_code=401, content={
+            "error": {
+                "code": "two_factor_required",
+                "message": "Enter the 6-digit code from your authenticator app, or a recovery code.",
+                "hint": "Open your authenticator app, or use one of your recovery codes.",
+                "two_factor_token": create_pending_token(
+                    user.id, body.remember_me),
+            },
+        })
     if passwords.needs_rehash(user.password_hash):
         user.password_hash = passwords.hash_password(body.password)
     user.last_login_at = _now()
@@ -765,89 +811,414 @@ async def logout(
     return {"message": "Signed out."}
 
 
-# ---------------------------------------------------------------- Google OIDC
+# ---------------------------------------------------------------- 2FA (TOTP + recovery codes)
+# Owner order 2026-12-05 04:26: RECOVERY CODES, NOT WebAuthn.
+# Contract with the frontend (frontend commit cbaeb1d):
+# - GET    /v1/auth/2fa/status      -> {enabled: bool}
+# - POST   /v1/auth/2fa/setup       -> {otpauth_url, secret}
+# - POST   /v1/auth/2fa/verify      -> THE ENABLE STEP: verify the
+#          6-digit TOTP code, enable 2FA, return {recovery_codes: [3]}
+#          (plaintext, once). /v1/auth/2fa/enable is an alias.
+# - POST   /v1/auth/2fa/disable     -> {code} or {password}
+# - POST   /v1/auth/2fa/recovery-codes/regenerate -> {recovery_codes: [3]}
+# - POST   /v1/auth/2fa/login {two_factor_token, code} -> the login
+#          challenge (contract 2026-12-05 04:49): ONE prompt accepting
+#          EITHER a TOTP code OR a recovery code (TOTP tried first,
+#          then the recovery hash; a valid recovery code is consumed).
+#          Login itself returns 401 {error: {code:
+#          "two_factor_required", two_factor_token}} — no session, no
+#          email OTP, ever, for 2FA.
+# - POST   /v1/auth/2fa/login-verify and /v1/auth/2fa/recovery are
+#          kept as aliases (TOTP-only / recovery-only).
+# - POST   /v1/auth/2fa/email-otp/send {two_factor_token} -> emails a
+#          6-digit OTP (purpose "2fa_email", same length/expiry as the
+#          verification OTP) and returns {sent, code_length}. This is
+#          the backend for the "email OTP verify" text line below the
+#          2FA prompt (owner order 2026-12-05 04:52, refined 04:54 —
+#          a simple text line, NOT a button/section; the frontend owns
+#          the exact text/placement). POST /v1/auth/2fa/email-otp/
+#          verify {two_factor_token, code} completes the login. The
+#          2FA prompt itself is shown ONLY when TOTP is active on the
+#          account (the login gate checks user.totp_enabled); the
+#          email OTP completes one login and never disables 2FA.
+# The TOTP secret is stored ENCRYPTED (app.two_factor); recovery codes
+# are stored as SHA-256 hashes only, single-use.
 
-@router.post("/google")
-async def google_signin(
-    body: GoogleBody, request: Request, response: Response,
-    db: AsyncSession = Depends(get_db),
+class TwoFactorCodeBody(BaseModel):
+    code: str = Field(min_length=1, max_length=12)
+
+
+class TwoFactorDisableBody(BaseModel):
+    code: str | None = None
+    password: str | None = None
+
+
+class TwoFactorTokenBody(BaseModel):
+    # A 2FA pending token, no code: the email-OTP send endpoint only
+    # needs the token (the code is emailed, not submitted).
+    pending_token: str | None = None
+    two_factor_token: str | None = None
+
+
+class TwoFactorLoginBody(TwoFactorTokenBody):
+    # Canonical field (login-2FA contract 2026-12-05 04:49) is
+    # two_factor_token; pending_token is the older alias — either works.
+    code: str = Field(min_length=1, max_length=64)
+
+
+async def _issue_recovery_codes(db: AsyncSession, user: User) -> list[str]:
+    """Delete all of the user's codes and issue exactly 3 new ones.
+    Returns the plaintext codes (once — the caller returns them and
+    never stores them). Commits."""
+    await db.execute(
+        delete(UserRecoveryCode).where(UserRecoveryCode.user_id == user.id))
+    codes = generate_recovery_codes()
+    for code in codes:
+        db.add(UserRecoveryCode(user_id=user.id,
+                                code_hash=hash_recovery_code(code)))
+    await db.commit()
+    return codes
+
+
+def _decrypt_user_totp_secret(user: User) -> str | None:
+    blob = getattr(user, "totp_secret", None)
+    if not blob:
+        return None
+    try:
+        return decrypt_totp_secret(blob)
+    except Exception:  # noqa: BLE001 - an undecryptable secret never verifies
+        return None
+
+
+@router.get("/2fa/status")
+async def twofa_status(user: User = Depends(get_current_user)):
+    return {"enabled": bool(getattr(user, "totp_enabled", False))}
+
+
+@router.post("/2fa/setup")
+async def twofa_setup(
+    request: Request, db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
     session, _ = await get_session_and_user(request, db)
     require_csrf(request, session)
-    settings = get_settings()
-    if not settings.google_client_id:
-        raise api_error(503, "google_not_configured",
-                        "Sign in with Google is not set up yet.",
-                        "Use email and password instead.")
-    try:
-        from google.auth.transport import requests as google_requests
-        from google.oauth2 import id_token as google_id_token
+    if user.totp_enabled:
+        raise api_error(400, "two_factor_already_enabled",
+                        "Two-factor authentication is already enabled.",
+                        "Disable it first if you want to set it up again.")
+    secret = generate_totp_secret()
+    user.totp_secret = encrypt_totp_secret(secret)
+    await db.commit()
+    return {"secret": secret, "otpauth_url": otpauth_url(secret, user.email)}
 
-        info = google_id_token.verify_oauth2_token(
-            body.id_token, google_requests.Request(), settings.google_client_id
+
+@router.post("/2fa/verify")
+@router.post("/2fa/enable")
+async def twofa_verify(
+    body: TwoFactorCodeBody, request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Enable step: verify the 6-digit TOTP code against the secret
+    from /2fa/setup, enable 2FA and issue exactly 3 recovery codes
+    (plaintext, once, in this response)."""
+    session, _ = await get_session_and_user(request, db)
+    require_csrf(request, session)
+    if user.totp_enabled:
+        raise api_error(400, "two_factor_already_enabled",
+                        "Two-factor authentication is already enabled.",
+                        "Disable it first if you want to set it up again.")
+    secret = _decrypt_user_totp_secret(user)
+    if secret is None:
+        raise api_error(400, "two_factor_not_setup",
+                        "Set up two-factor authentication first.",
+                        "Open the setup step to get a secret and QR code.")
+    if not verify_totp_code(secret, body.code):
+        raise api_error(400, "invalid_code",
+                        "That code is not correct. Check your authenticator app and try again.",
+                        "Check the app and enter the current 6-digit code.")
+    user.totp_enabled = True
+    codes = await _issue_recovery_codes(db, user)
+    return {"enabled": True, "recovery_codes": codes}
+
+
+@router.post("/2fa/disable")
+async def twofa_disable(
+    body: TwoFactorDisableBody, request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    session, _ = await get_session_and_user(request, db)
+    require_csrf(request, session)
+    if not user.totp_enabled:
+        raise api_error(400, "two_factor_not_enabled",
+                        "Two-factor authentication is not enabled.",
+                        "There is nothing to disable.")
+    ok = False
+    if body.code:
+        secret = _decrypt_user_totp_secret(user)
+        ok = secret is not None and verify_totp_code(secret, body.code)
+    elif body.password:
+        ok = passwords.verify_password(user.password_hash, body.password)
+    if not ok:
+        raise api_error(401, "invalid_credentials",
+                        "That code or password is not correct.",
+                        "Enter the current 6-digit code or your password.")
+    user.totp_enabled = False
+    user.totp_secret = None
+    await db.execute(
+        delete(UserRecoveryCode).where(UserRecoveryCode.user_id == user.id))
+    await db.commit()
+    return {"enabled": False, "message": "Two-factor authentication is disabled."}
+
+
+@router.post("/2fa/recovery-codes/regenerate")
+async def twofa_regenerate_codes(
+    request: Request, db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    session, _ = await get_session_and_user(request, db)
+    require_csrf(request, session)
+    if not user.totp_enabled:
+        raise api_error(400, "two_factor_not_enabled",
+                        "Two-factor authentication is not enabled.",
+                        "Enable it first.")
+    codes = await _issue_recovery_codes(db, user)
+    return {"recovery_codes": codes}
+
+
+async def _complete_twofa_login(
+    db: AsyncSession, user: User, request: Request, response: Response,
+    remember_me: bool,
+) -> dict:
+    """Finish a 2FA-gated login: the second factor already verified."""
+    user.last_login_at = _now()
+    await db.commit()
+    token, _sess = await create_session(db, user, request, remember_me)
+    set_session_cookie(response, token, remember_me)
+    _adopt_device_uploads(request, user)
+    return {"user": _public_user(user), "message": "Signed in."}
+
+
+async def _resolve_twofa_login(
+    body: TwoFactorLoginBody | TwoFactorTokenBody,
+    request: Request, db: AsyncSession,
+    *, rate_key: str = "2fa-login", rate_limit: int = 10,
+    rate_window: int = 900,
+) -> tuple[User, bool]:
+    """Resolve a login-challenge request to (user, remember_me).
+
+    No session yet, so CSRF is checked against the anonymous secret
+    (same as the login endpoint). The token is short-lived (10 min):
+    an expired/invalid token means "sign in again"."""
+    session, _ = await get_session_and_user(request, db)
+    require_csrf(request, session)
+    rate_limit_or_429(ip_key(request, rate_key), rate_limit, rate_window,
+                      "sign-in code")
+    token = body.two_factor_token or body.pending_token
+    pending = verify_pending_token(token) if token else None
+    if pending is None:
+        raise api_error(401, "invalid_token",
+                        "This sign-in expired. Sign in again.",
+                        "Sign in again to get a new code prompt.")
+    user_id, remember_me = pending
+    user = await db.get(User, user_id)
+    if (user is None or user.deleted_at is not None
+            or not user.totp_enabled):
+        raise api_error(401, "invalid_code",
+                        "That code is not correct.",
+                        "Check the code and try again.")
+    return user, remember_me
+
+
+def _totp_matches(user: User, code: str) -> bool:
+    secret = _decrypt_user_totp_secret(user)
+    return secret is not None and verify_totp_code(secret, code)
+
+
+async def _consume_recovery_code(db: AsyncSession, user: User,
+                                 code: str) -> bool:
+    """Consume ONE unused recovery code (single-use). True if the
+    code was valid and is now used up; False otherwise."""
+    row = (await db.execute(
+        select(UserRecoveryCode).where(
+            UserRecoveryCode.user_id == user.id,
+            UserRecoveryCode.code_hash == hash_recovery_code(code),
+            UserRecoveryCode.used_at.is_(None),
         )
-    except Exception:
-        raise api_error(401, "invalid_google_token",
-                        "Google could not verify this sign-in. Please try again.",
-                        "Try signing in with Google again, or use email and password.")
-    if info.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
-        raise api_error(401, "invalid_google_token",
-                        "Google could not verify this sign-in. Please try again.",
-                        "Try signing in again.")
-    if not info.get("email_verified"):
-        raise api_error(401, "google_email_unverified",
-                        "Your Google email address is not verified.",
-                        "Verify your email with Google first.")
-    email = normalize_email(info.get("email", ""))
-    subject = str(info.get("sub", ""))
-    if not email or not subject:
-        raise api_error(401, "invalid_google_token",
-                        "Google did not return an email address.",
-                        "Try signing in again.")
-    result = await db.execute(
-        select(AuthIdentity).where(
-            AuthIdentity.provider == "google", AuthIdentity.subject == subject
+    )).scalar_one_or_none()
+    if row is None:
+        return False
+    row.used_at = _now()
+    await db.commit()
+    return True
+
+
+@router.post("/2fa/login")
+async def twofa_login(
+    body: TwoFactorLoginBody, request: Request, response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Login challenge, UNIFIED (contract 2026-12-05 04:49): ONE prompt
+    — the code is EITHER a 6-digit TOTP code from the authenticator
+    app OR a recovery code ("2FA ya passkey"). TOTP is tried first,
+    then the recovery-code hash. A valid recovery code is CONSUMED
+    (single-use; reusing it fails). On success the session is created
+    and the user returned, same as a normal login. There is NO email
+    OTP involved in 2FA at any point — email is never a recovery
+    method for 2FA."""
+    user, remember_me = await _resolve_twofa_login(body, request, db)
+    if _totp_matches(user, body.code):
+        return await _complete_twofa_login(db, user, request, response,
+                                           remember_me)
+    if await _consume_recovery_code(db, user, body.code):
+        return await _complete_twofa_login(db, user, request, response,
+                                           remember_me)
+    raise api_error(401, "invalid_code",
+                    "That code is not correct. Check your authenticator app or recovery codes and try again.",
+                    "Enter the current 6-digit code, or one of your recovery codes.")
+
+
+@router.post("/2fa/login-verify")
+async def twofa_login_verify(
+    body: TwoFactorLoginBody, request: Request, response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Login challenge (TOTP only) — alias kept for the Security-tab
+    frontend (commit cbaeb1d). The canonical route is /2fa/login."""
+    user, remember_me = await _resolve_twofa_login(body, request, db)
+    if not _totp_matches(user, body.code):
+        raise api_error(401, "invalid_code",
+                        "That code is not correct. Check your authenticator app and try again.",
+                        "Check the app and enter the current 6-digit code.")
+    return await _complete_twofa_login(db, user, request, response, remember_me)
+
+
+@router.post("/2fa/recovery")
+async def twofa_login_recovery(
+    body: TwoFactorLoginBody, request: Request, response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Login challenge (recovery code only) — alias kept for the
+    Security-tab frontend (commit cbaeb1d). The canonical route is
+    /2fa/login, which accepts either code type."""
+    user, remember_me = await _resolve_twofa_login(body, request, db)
+    if not await _consume_recovery_code(db, user, body.code):
+        raise api_error(401, "invalid_code",
+                        "That recovery code is not correct or was already used.",
+                        "Check the code and try again — each code works once.")
+    return await _complete_twofa_login(db, user, request, response, remember_me)
+
+
+async def _issue_2fa_email_otp(db: AsyncSession, user: User,
+                               ) -> tuple[str, bool]:
+    """Issue the 6-digit email OTP used ONLY as the login alternative
+    on the 2FA screen (owner order 2026-12-05 04:52, refined 04:54:
+    the simple text line "email OTP verify" directly below the 2FA
+    prompt). Separate purpose ("2fa_email") so the code can never
+    double as a registration-verification code: it is valid ONLY at
+    POST /v1/auth/2fa/email-otp/verify while a 2FA pending token is
+    live. Same length (6) and expiry setting as the verification OTP.
+    It completes ONE login; it does not disable 2FA or bypass it
+    permanently — the passkey (recovery codes) remains the 2FA
+    recovery method."""
+    old = await db.execute(
+        select(EmailOtp).where(
+            EmailOtp.user_id == user.id,
+            EmailOtp.purpose == "2fa_email",
+            EmailOtp.used_at.is_(None),
         )
     )
-    identity = result.scalar_one_or_none()
-    user: User | None = None
-    if identity is not None:
-        user = await db.get(User, identity.user_id)
-    if user is None:
-        result = await db.execute(select(User).where(User.email == email))
-        user = result.scalar_one_or_none()
-    is_new = False
-    if user is None:
-        user = User(
-            email=email,
-            display_name=str(info.get("name") or email.split("@")[0]),
-            password_hash=None,
-            plan="free",
-            email_verified_at=_now(),
-        )
-        db.add(user)
+    for row in old.scalars().all():
+        row.used_at = _now()
+    code = _otp_code(OTP_VERIFICATION_LENGTH)
+    expiry = await otp_expiry_minutes(db)
+    db.add(EmailOtp(
+        user_id=user.id,
+        purpose="2fa_email",
+        code_hash=passwords.hash_token(code),
+        expires_at=_now() + timedelta(minutes=expiry),
+    ))
+    await db.commit()
+    sent = await send_template_email(
+        db, "verify_otp", user.email,
+        "Your sign-in code — Quick IMG Convert",
+        "Hi {name},\n\nYour sign-in code is: {code}\n\n"
+        f"It expires in {expiry} minutes. If you did not ask for this, ignore this email.",
+        html_body=email_html.render_otp_email_html(
+            title="Sign in to Quick IMG Convert",
+            heading="Sign in to Quick IMG Convert",
+            intro="Use the code below to sign in.",
+            code=code, site_url=get_settings().site_url,
+            expiry_minutes=expiry,
+        ),
+        name=user.display_name or "there", code=code,
+        expiry_minutes=expiry,
+    )
+    return code, sent
+
+
+@router.post("/2fa/email-otp/send")
+async def twofa_email_otp_send(
+    body: TwoFactorTokenBody, request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Email-OTP alternative on the 2FA login screen: while the user is
+    in the 2FA pending state (correct email+password, 2FA active),
+    email a 6-digit OTP and return {sent: true}. No session yet. The
+    code is sent through the existing OTP system (same 6-digit length
+    and expiry setting); sending is rate-limited (5/hour/IP) so the
+    link cannot be used to spam a mailbox."""
+    user, _ = await _resolve_twofa_login(
+        body, request, db, rate_key="2fa-email-otp-send",
+        rate_limit=5, rate_window=3600)
+    _, sent = await _issue_2fa_email_otp(db, user)
+    return {"sent": sent, "code_length": OTP_VERIFICATION_LENGTH}
+
+
+@router.post("/2fa/email-otp/verify")
+async def twofa_email_otp_verify(
+    body: TwoFactorLoginBody, request: Request, response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Verify the emailed OTP from the 2FA login screen and complete
+    the login (session + cookie + user, same as a normal login).
+    Failures are 401, like the other 2FA challenge endpoints. The code
+    is single-use; 5 wrong attempts voids it."""
+    user, remember_me = await _resolve_twofa_login(body, request, db)
+    code = (body.code or "").strip()
+    if len(code) != OTP_VERIFICATION_LENGTH or not code.isdigit():
+        raise api_error(401, "invalid_code",
+                        "Enter the 6-digit code we sent to your email.",
+                        "Check the email and enter all 6 digits.")
+    record = await _active_otp(db, user, purpose="2fa_email")
+    if record is None:
+        raise api_error(401, "invalid_code",
+                        "No email code is active. Send a new code from the sign-in screen.",
+                        "Send a new code and try again.")
+    if record.attempts >= OTP_MAX_ATTEMPTS:
+        record.used_at = _now()
         await db.commit()
-        is_new = True
-    if identity is None:
-        db.add(AuthIdentity(user_id=user.id, provider="google", subject=subject, email=email))
+        raise api_error(401, "too_many_attempts",
+                        "Too many wrong attempts. This code is void — send a new one.",
+                        "Send a new code.")
+    if (ensure_aware(record.expires_at) or _now()) <= _now():
+        record.used_at = _now()
         await db.commit()
-    if user.email_verified_at is None:
-        user.email_verified_at = _now()
+        raise api_error(401, "expired_code",
+                        "This code has expired. Send a new one.",
+                        "Send a new code.")
+    if not passwords.constant_time_equal(
+            passwords.hash_token(code), record.code_hash):
+        record.attempts += 1
         await db.commit()
-    if user.banned:
-        raise api_error(403, "account_banned",
-                        f"Your account is banned. {user.ban_reason or ''}".strip(),
-                        "Contact support if you think this is a mistake.")
-    if is_new:
-        await add_notification(
-            db, user.id, "welcome", "Welcome to Quick IMG Convert",
-            "Your account is ready. You get 25 free conversions every day.",
-            href="/account",
-        )
-    token, _sess = await create_session(db, user, request, body.remember_me)
-    set_session_cookie(response, token, body.remember_me)
-    _adopt_device_uploads(request, user)
-    return {"user": _public_user(user), "message": "Signed in with Google."}
+        raise api_error(401, "invalid_code",
+                        "That code is not correct. Check the email and try again.",
+                        "Check the email and try again.")
+    record.used_at = _now()
+    await db.commit()
+    return await _complete_twofa_login(db, user, request, response,
+                                       remember_me)
 
 
 # ---------------------------------------------------------------- forgot / reset
@@ -859,7 +1230,7 @@ async def forgot_password(
     """Forgot password (owner order 2026-12-04 — real email OTP): the
     reset code is emailed to the user (the admin-saved template; the
     designed HTML is only the fallback when no template is saved) and
-    is NEVER returned in the response. Unknown / deleted / Google-only
+    is NEVER returned in the response. Unknown / deleted / passwordless
     emails get 400 ``account_not_found`` so the frontend knows not to
     advance; banned accounts get 403. Per-email hourly rate limits
     still apply. code_length is the configured reset length, so the
@@ -954,8 +1325,20 @@ async def verify_email(
                 old_email=old_email,
             )
             return {"message": "Your email address has been changed."}
+        # B11: the welcome in-app notification is created here, on
+        # FIRST verification (was not verified before this call) — the
+        # account only becomes usable now. It is never created at
+        # register (the row is unverified, not a user, until here).
+        was_verified = user.email_verified_at is not None
         user.email_verified_at = _now()
         await db.commit()
+        if not was_verified:
+            await add_notification(
+                db, user.id, "welcome",
+                "Welcome to Quick IMG Convert",
+                "Your account is ready. You get 25 free conversions every day.",
+                href="/account",
+            )
         # Welcome email (owner order: every email type uses its
         # admin-saved template): sent once when the email is verified —
         # the account is ready at this point. Best-effort, like the
@@ -1082,6 +1465,14 @@ async def verify_otp(
     set_session_cookie(response, token, body.remember_me)
     _adopt_device_uploads(request, user)
     if not was_verified:
+        # B11: welcome in-app notification, created once at first
+        # verification (never at register).
+        await add_notification(
+            db, user.id, "welcome",
+            "Welcome to Quick IMG Convert",
+            "Your account is ready. You get 25 free conversions every day.",
+            href="/account",
+        )
         await send_template_email(
             db, "welcome", user.email,
             "Welcome to Quick IMG Convert",

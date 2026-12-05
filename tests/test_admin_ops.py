@@ -117,7 +117,21 @@ def test_admin_reports_overview(client):
     assert d["totals"]["bytes_out"] == 2300
     assert d["totals"]["mrr_cents"] == 400  # basic monthly subscription
     assert len(d["daily"]) == 30
-    assert d["daily"][-1]["conversions"] == 6  # today: 5 done + 1 failed
+    # "Today" is UTC-date based (func.date on the stored UTC
+    # timestamp), and the seed's failed job is created_at = now - 10
+    # minutes — so between 00:00 and 00:10 UTC it lands on the
+    # previous UTC date and today holds 5, not 6. Compute the
+    # expected today-count from the seeded rows instead of hardcoding.
+    from datetime import datetime as _dt, timezone as _tz
+    import sqlite3 as _sqlite3
+
+    _conn = _sqlite3.connect(client.db_path)
+    _today = _dt.now(_tz.utc).date().isoformat()
+    _expected_today = sum(
+        1 for (_ts,) in _conn.execute("SELECT created_at FROM jobs")
+        if str(_ts)[:10] == _today)
+    _conn.close()
+    assert d["daily"][-1]["conversions"] == _expected_today
     assert d["top_pairs"][0]["pair_slug"] == "jpg-to-png"
     assert d["top_pairs"][0]["count"] == 6
     assert d["engine_errors"] == [

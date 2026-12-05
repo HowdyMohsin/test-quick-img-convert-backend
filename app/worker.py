@@ -232,7 +232,22 @@ class Worker:
         except Exception as exc:  # noqa: BLE001
             result["grace_sweep"] = f"failed: {exc}"
         try:
-            result["purge"] = purge_expired(self.store, self.data_dir)
+            # Retention is the history_retention_days admin setting
+            # (code default 1 day): the purge deletes jobs/uploads
+            # older than that, in hours. A DbStore reads the setting
+            # from its own engine; anything else falls back to 24h.
+            from app.retention import get_history_retention_days_sync
+
+            try:
+                engine = getattr(self.store, "_engine", None)
+                retention_hours = (
+                    get_history_retention_days_sync(engine) * 24
+                    if engine is not None else 24)
+            except Exception:  # noqa: BLE001 - unreadable setting means 24h
+                retention_hours = 24
+            result["purge"] = purge_expired(
+                self.store, self.data_dir, retention_hours=retention_hours)
+            result["purge_retention_hours"] = retention_hours
         except Exception as exc:  # noqa: BLE001
             result["purge"] = {"error": str(exc)}
         return result

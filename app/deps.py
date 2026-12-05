@@ -45,7 +45,6 @@ class Settings:
     retention_hours: int = field(default_factory=lambda: int(_env("RETENTION_HOURS", "24")))
     env: str = field(default_factory=lambda: _env("ENV", "development"))
     api_docs: bool = field(default_factory=lambda: _env("API_DOCS", "false").lower() == "true")
-    google_client_id: str = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID", ""))
     pkr_per_usd: float = field(default_factory=lambda: float(_env("PKR_PER_USD", "280")))
     approval_window_hours: int = field(default_factory=lambda: int(_env("APPROVAL_WINDOW_HOURS", "24")))
     # Email verification is ON in the code itself (owner order

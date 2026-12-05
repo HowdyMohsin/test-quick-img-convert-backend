@@ -35,7 +35,22 @@ PNG_1X1 = base64.b64decode(
 
 @pytest.fixture(scope="module")
 def client():
-    from app.deps import reset_settings
+    from app import pipeline as _pipeline
+    from app.deps import reset_engine, reset_settings
+    from app.rate_limit import reset_rate_limits
+
+    # The async engine AND the sync pipeline store are module-global
+    # singletons: in a full-suite run they still point at whichever
+    # database the previous module bound them to. Reset both so this
+    # module's app really uses DB_PATH (otherwise uploads land in the
+    # stale database and _seed_device_job reads an empty DB_PATH).
+    # Also drop a stale DB file from a killed earlier run.
+    if os.path.exists(DB_PATH):
+        os.remove(DB_PATH)
+    reset_settings()
+    reset_engine()
+    _pipeline._DEFAULT_STORE = None
+    reset_rate_limits()
 
     os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{DB_PATH}"
     # SITE_URL must be http here: the code default is the https Vercel
@@ -53,6 +68,9 @@ def client():
     os.environ.pop("DATABASE_URL", None)
     os.environ.pop("SITE_URL", None)
     reset_settings()
+    reset_engine()
+    _pipeline._DEFAULT_STORE = None
+    reset_rate_limits()
 
 
 def _csrf(client):

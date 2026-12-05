@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .models import (
     AdSlot,
     Announcement,
+    Avatar,
     EmailTemplate,
     PaymentProvider,
     Plan,
@@ -192,10 +193,34 @@ SITE_SETTINGS = {
     "approval_window_text": "Manual payments are reviewed within 24 hours.",
     "maintenance_mode": False,
     "retention_hours": 24,
+    # History retention in DAYS (owner order 2026-12-05 04:29): admin
+    # setting, code default 1 day when unset. The live value (7) is set
+    # manually in the database / admin panel — never in the code.
+    "history_retention_days": 1,
     "anonymous_limits": ANONYMOUS_LIMITS,
     "consent_required": True,
     "cmp_configured": False,
 }
+
+# Default avatars (owner order 2026-12-05 04:28): illustrated FILE
+# FORMATS, not people. Keys avatar-jpg ... avatar-heic, ordered by
+# sort. The image files (1024x1024 PNG, 1:1) are uploaded through the
+# admin later — seeded rows carry the /v1/avatars/{key}/image
+# serve-route URL as a placeholder image_url. avatar-jpg is the
+# default. Existing rows are never overwritten (an admin's uploaded
+# image_url / label survives every redeploy).
+AVATARS = [
+    ("avatar-jpg", "JPG", 1),
+    ("avatar-png", "PNG", 2),
+    ("avatar-webp", "WEBP", 3),
+    ("avatar-gif", "GIF", 4),
+    ("avatar-pdf", "PDF", 5),
+    ("avatar-svg", "SVG", 6),
+    ("avatar-bmp", "BMP", 7),
+    ("avatar-tiff", "TIFF", 8),
+    ("avatar-avif", "AVIF", 9),
+    ("avatar-heic", "HEIC", 10),
+]
 
 
 async def _insert_if_missing(db: AsyncSession, model, key, obj) -> None:
@@ -207,7 +232,16 @@ async def _insert_if_missing(db: AsyncSession, model, key, obj) -> None:
 async def seed(db: AsyncSession) -> dict[str, int]:
     """Insert all defaults that are missing. Returns counts inserted."""
     counts = {"plans": 0, "providers": 0, "ad_slots": 0, "popups": 0,
-              "announcements": 0, "email_templates": 0, "site_settings": 0}
+              "announcements": 0, "email_templates": 0, "site_settings": 0,
+              "avatars": 0}
+    for key, label, sort in AVATARS:
+        if await db.get(Avatar, key) is None:
+            db.add(Avatar(
+                key=key, label=label,
+                image_url=f"/v1/avatars/{key}/image",
+                sort=sort, active=True, is_default=(key == "avatar-jpg"),
+            ))
+            counts["avatars"] += 1
     for p in PLANS:
         if await db.get(Plan, p["id"]) is None:
             db.add(Plan(**p))

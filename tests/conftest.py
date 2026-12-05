@@ -114,6 +114,23 @@ async def _seed(session):
     )
     session.add(user)
     await session.flush()
+    # The 10 default format avatars (same seed as app.seed): the admin
+    # avatar manager lists them, and tests patch/upload against them.
+    from app.models import Avatar as _Avatar
+
+    for _i, (_key, _label) in enumerate([
+        ("avatar-jpg", "JPG"), ("avatar-png", "PNG"),
+        ("avatar-webp", "WEBP"), ("avatar-gif", "GIF"),
+        ("avatar-pdf", "PDF"), ("avatar-svg", "SVG"),
+        ("avatar-bmp", "BMP"), ("avatar-tiff", "TIFF"),
+        ("avatar-avif", "AVIF"), ("avatar-heic", "HEIC"),
+    ], start=1):
+        session.add(_Avatar(
+            key=_key, label=_label,
+            image_url=f"/v1/avatars/{_key}/image", sort=_i,
+            active=True, is_default=(_key == "avatar-jpg"),
+        ))
+    await session.flush()
     session.add_all(
         [
             UserSession(
@@ -254,6 +271,9 @@ def client():
     app = FastAPI()
     install_admin_error_handlers(app)
     app.include_router(admin_auth.router)
+    from app.avatars import admin_router as avatars_admin_router
+
+    app.include_router(avatars_admin_router)
     app.include_router(routers_admin.router)
     app.include_router(routers_admin_ads.router)
     app.include_router(routers_admin_ads.router_admin)

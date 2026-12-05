@@ -163,8 +163,6 @@ async def cmd_check_config(_args) -> int:
         check("DATA_DIR writable", True, True, settings.data_dir)
     except OSError as exc:
         check("DATA_DIR writable", False, True, str(exc))
-    check("GOOGLE_CLIENT_ID", bool(settings.google_client_id), False,
-          "Google sign-in hidden" if not settings.google_client_id else "set")
     check("PKR_PER_USD", settings.pkr_per_usd > 0, False, str(settings.pkr_per_usd))
     check("common-password list", True, False, passwords.common_password_source())
 
