@@ -470,7 +470,18 @@ def _user_dict(user) -> dict:
     avatar_key = getattr(user, "avatar_key", None)
     avatar_custom = bool(getattr(user, "avatar_custom_path", None))
     if avatar_custom:
-        avatar_url = f"/admin/users/{user.id}/avatar/image"
+        # Version by file mtime (same as avatar_url_for): the path is
+        # the same after every upload, so without a version the admin
+        # page keeps showing the previously cached image.
+        _v = ""
+        try:
+            from pathlib import Path as _Path
+            _p = _Path(str(getattr(user, "avatar_custom_path")))
+            if _p.is_file():
+                _v = f"?v={int(_p.stat().st_mtime)}"
+        except OSError:
+            _v = ""
+        avatar_url = f"/admin/users/{user.id}/avatar/image{_v}"
     elif avatar_key:
         avatar_url = f"/v1/avatars/{avatar_key}/image"
     else:

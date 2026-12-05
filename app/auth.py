@@ -688,9 +688,25 @@ def avatar_url_for(user: User) -> str | None:
     when one exists, else the chosen default avatar's serve URL,
     else None. ``avatar_key`` and ``avatar_custom_path`` are mutually
     exclusive — exactly one is set at a time — so this never has to
-    guess which one is active."""
+    guess which one is active.
+
+    The custom URL carries ?v=<file mtime>: the path is the same
+    after every upload, so without a version the browser (and the
+    CDN in front of it) keeps showing the previously cached image
+    even though the server already has the new one. The version
+    changes only when the file itself is re-uploaded, so a fresh
+    fetch happens exactly then and the cached copy stays valid
+    while the image is unchanged."""
     if getattr(user, "avatar_custom_path", None):
-        return "/v1/me/avatar/image"
+        v = ""
+        try:
+            from pathlib import Path
+            p = Path(str(getattr(user, "avatar_custom_path")))
+            if p.is_file():
+                v = f"?v={int(p.stat().st_mtime)}"
+        except OSError:
+            v = ""
+        return f"/v1/me/avatar/image{v}"
     avatar_key = getattr(user, "avatar_key", None)
     return f"/v1/avatars/{avatar_key}/image" if avatar_key else None
 

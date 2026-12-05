@@ -413,7 +413,9 @@ def test_custom_avatar_upload_and_exclusion(env_client):
     assert r.status_code == 200, r.text
     assert r.json()["avatar_custom"] is True
     assert r.json()["avatar_key"] is None
-    assert r.json()["avatar_url"] == "/v1/me/avatar/image"
+    # Versioned by file mtime (?v=...) so a re-upload busts the cache.
+    assert r.json()["avatar_url"].startswith("/v1/me/avatar/image")
+    assert "?v=" in r.json()["avatar_url"]
     # The custom image serves inline.
     r = c.get("/v1/me/avatar/image")
     assert r.status_code == 200, r.text
