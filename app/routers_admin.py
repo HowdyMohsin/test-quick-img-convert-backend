@@ -28,12 +28,13 @@ import json
 import math
 import os
 import re
+from pathlib import Path
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import (
     Boolean,
@@ -460,6 +461,20 @@ async def _clear_setting(db: AsyncSession, key: str) -> None:
 
 
 def _user_dict(user) -> dict:
+    # Avatar (admin Users Detail shows the selected avatar icon):
+    # a custom upload is served by GET /admin/users/{id}/avatar/image
+    # (the /v1/me/avatar/image route is the signed-in user's own, so
+    # it cannot show another user's custom avatar); a default avatar
+    # uses the public /v1/avatars/{key}/image route. None when the
+    # user has neither.
+    avatar_key = getattr(user, "avatar_key", None)
+    avatar_custom = bool(getattr(user, "avatar_custom_path", None))
+    if avatar_custom:
+        avatar_url = f"/admin/users/{user.id}/avatar/image"
+    elif avatar_key:
+        avatar_url = f"/v1/avatars/{avatar_key}/image"
+    else:
+        avatar_url = None
     return {
         "id": str(user.id),
         "email": user.email,
@@ -473,6 +488,9 @@ def _user_dict(user) -> dict:
         "created_at": user.created_at.isoformat() if getattr(user, "created_at", None) else None,
         "last_login_at": user.last_login_at.isoformat() if getattr(user, "last_login_at", None) else None,
         "last_seen_at": user.last_seen_at.isoformat() if getattr(user, "last_seen_at", None) else None,
+        "avatar_key": avatar_key,
+        "avatar_custom": avatar_custom,
+        "avatar_url": avatar_url,
     }
 
 
@@ -935,6 +953,36 @@ async def user_detail(
         ],
         "notes": await _user_notes(db, user.id),
     }
+
+
+@router.get("/users/{user_id}/avatar/image")
+async def user_avatar_image(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    admin=Depends(require_admin("users", "read")),
+):
+    """Serve a user's current custom avatar image for the admin.
+
+    The /v1/me/avatar/image route is the signed-in user's own, so it
+    cannot show another user's custom upload — the admin Users Detail
+    page uses this route instead. 404 when the user has no custom
+    upload or the file is missing (the page falls back to initials).
+    Default avatars are served by the public /v1/avatars/{key}/image
+    route, so this endpoint only handles the custom upload."""
+    user = await _get_user_or_404(db, user_id)
+    path = getattr(user, "avatar_custom_path", None)
+    if not path:
+        raise admin_error(404, "not_found", "This user has no custom avatar.",
+                          "The user has not uploaded a photo.")
+    fpath = Path(path)
+    if not fpath.is_file():
+        raise admin_error(404, "not_found", "This user's avatar file is missing.",
+                          "Ask the user to upload their photo again.")
+    media = {"png": "image/png", "jpg": "image/jpeg",
+             "webp": "image/webp"}.get(fpath.suffix.lstrip(".").lower(),
+                                       "application/octet-stream")
+    return FileResponse(fpath, media_type=media,
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.post("/users/{user_id}/ban")
