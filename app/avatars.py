@@ -191,7 +191,7 @@ async def avatar_image(key: str, db: AsyncSession = Depends(get_db)):
              "webp": "image/webp"}.get(path.suffix.lstrip(".").lower(),
                                        "application/octet-stream")
     return FileResponse(path, media_type=media,
-                        headers={"Cache-Control": "public, max-age=86400"})
+                        headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- admin

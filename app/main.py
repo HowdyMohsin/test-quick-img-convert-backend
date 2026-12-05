@@ -460,7 +460,7 @@ def _register_account_routes(app: FastAPI) -> None:
                  "webp": "image/webp"}.get(path.suffix.lstrip(".").lower(),
                                            "application/octet-stream")
         return FileResponse(path, media_type=media,
-                            headers={"Cache-Control": "private, max-age=86400"})
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/me/export")
     async def export_me(request: Request, db: AsyncSession = Depends(get_db),
