@@ -426,8 +426,15 @@ async def _issue_otp(db: AsyncSession, user: User,
         expires_at=_now() + timedelta(minutes=expiry),
     ))
     await db.commit()
+    # Template key "signin_otp" (not "verify_otp"): there is no admin
+    # template row for it, so send_template_email uses the designed
+    # "Sign in" HTML + subject below. The 2FA sign-in mail must never
+    # look like a registration "Verify your email" mail, or the user
+    # cannot tell an old code from the current one (owner bug
+    # 2026-12-05 20:07: code 916113 from an old mail was entered and
+    # rejected because a newer code had voided it).
     sent = await send_template_email(
-        db, "verify_otp", user.email,
+        db, "signin_otp", user.email,
         "Your verification code — Quick IMG Convert",
         "Hi {name},\n\nYour verification code is: {code}\n\n"
         f"It expires in {expiry} minutes. If you did not ask for this, ignore this email.",
@@ -1141,7 +1148,7 @@ async def _issue_2fa_email_otp(db: AsyncSession, user: User,
     ))
     await db.commit()
     sent = await send_template_email(
-        db, "verify_otp", user.email,
+        db, "signin_otp", user.email,
         "Your sign-in code — Quick IMG Convert",
         "Hi {name},\n\nYour sign-in code is: {code}\n\n"
         f"It expires in {expiry} minutes. If you did not ask for this, ignore this email.",
