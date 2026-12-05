@@ -405,13 +405,21 @@ def _register_account_routes(app: FastAPI) -> None:
         the frontend renders it with object-fit cover, centred by
         default. Uploading a custom avatar clears the default avatar
         key (mutually exclusive — one avatar at a time)."""
-        from app.avatars import validate_image_file
+        from app.avatars import optimize_avatar_image, validate_image_file
 
         session, _ = await get_session_and_user(request, db)
         require_csrf(request, session)
         data = await file.read()
         try:
             ext, _w, _h = validate_image_file(data)
+        except ValueError as exc:
+            raise api_error(400, "invalid_avatar", str(exc),
+                            "Upload a PNG, JPEG or WebP image.")
+        # Optimize for fast loading (owner 2026-12-05 20:46): resize
+        # to at most 256 px + compress, so the served avatar is a few
+        # KB instead of the full 512x512 crop. Extension unchanged.
+        try:
+            data, ext = optimize_avatar_image(data)
         except ValueError as exc:
             raise api_error(400, "invalid_avatar", str(exc),
                             "Upload a PNG, JPEG or WebP image.")

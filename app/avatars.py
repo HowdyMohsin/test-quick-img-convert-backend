@@ -101,6 +101,51 @@ def validate_image_file(data: bytes) -> tuple[str, int, int]:
     return ALLOWED_FORMATS[fmt], width, height
 
 
+def optimize_avatar_image(data: bytes, max_side: int = 256) -> tuple[bytes, str]:
+    """Optimize an uploaded avatar for fast loading (owner order
+    2026-12-05 20:46: images take too long to load, optimize after
+    upload to the server).
+
+    Avatars are displayed at most ~100 px (header ~36 px, picker
+    tiles ~100 px), so a 1024x1024 or 512x512 source is far larger
+    than ever shown. Resize to at most 256 px on the long side
+    (Lanczos, never upscale) and re-encode in the original format
+    with compression (PNG optimize, JPEG/WebP quality 82). Returns
+    (optimized_bytes, extension). Raises ValueError if the data is
+    not a valid image. The caller validates first; this only
+    shrinks, never rejects.
+    """
+    from PIL import Image
+
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except Exception:
+        raise ValueError("That file is not a valid image.") from None
+    fmt = (image.format or "").upper()
+    if fmt not in ALLOWED_FORMATS:
+        raise ValueError("The avatar must be a PNG, JPEG or WebP image.")
+    ext = ALLOWED_FORMATS[fmt]
+    if image.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+        image = image.convert("RGBA" if "A" in image.mode else "RGB")
+    width, height = image.size
+    if max(width, height) > max_side:
+        scale = max_side / max(width, height)
+        image = image.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.LANCZOS)
+    buf = io.BytesIO()
+    if fmt == "PNG":
+        image.save(buf, format="PNG", optimize=True)
+    elif fmt == "JPEG":
+        if image.mode in ("RGBA", "LA", "P"):
+            image = image.convert("RGB")
+        image.save(buf, format="JPEG", quality=82, optimize=True)
+    else:  # WEBP
+        image.save(buf, format="WEBP", quality=82, method=6)
+    return buf.getvalue(), ext
+
+
 def _validate_square_image(data: bytes) -> tuple[str, int]:
     """Validate an uploaded avatar: PNG/JPEG/WebP, square (1:1).
 
@@ -194,6 +239,14 @@ async def admin_create_avatar(
     data = await file.read()
     try:
         ext, _side = _validate_square_image(data)
+    except ValueError as exc:
+        raise admin_error(400, "invalid_avatar", str(exc),
+                          "Upload a square (1:1) PNG, JPEG or WebP image.")
+    # Optimize for fast loading (owner 2026-12-05 20:46): resize to
+    # at most 256 px + compress, so the served file is a few KB, not
+    # the full 1024x1024 upload. The stored extension stays the same.
+    try:
+        data, ext = optimize_avatar_image(data)
     except ValueError as exc:
         raise admin_error(400, "invalid_avatar", str(exc),
                           "Upload a square (1:1) PNG, JPEG or WebP image.")
