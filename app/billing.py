@@ -1055,6 +1055,34 @@ async def apply_event(db, models, event: NormalizedEvent) -> dict:
                 db, models, user, plan, event.provider_key, event.interval,
                 provider_sub_id=event.provider_sub_id,
                 coupon_code=event.coupon_code, period_end=event.period_end)
+            # Auto providers (Stripe/Paddle/Lemon Squeezy) have no manual
+            # payment request: record the completed payment so it shows in
+            # Payment History. Manual providers already have their request
+            # row (the admin approved it), so skip them. Guarded by the
+            # (provider_key, reference) unique key + an existence check so
+            # a re-played event never creates a duplicate or rolls back
+            # the subscription.
+            if (event.provider_sub_id
+                    and not str(event.provider_key).startswith("manual_")):
+                existing_req = (await db.execute(
+                    select(models.PaymentRequest).where(
+                        models.PaymentRequest.provider_key == event.provider_key,
+                        models.PaymentRequest.reference == event.provider_sub_id)
+                )).scalar_one_or_none()
+                if existing_req is None:
+                    amount = price_for_plan(plan, event.interval)
+                    db.add(models.PaymentRequest(
+                        user_id=user.id, plan_id=plan.id,
+                        interval=event.interval,
+                        provider_key=event.provider_key,
+                        coupon_code=event.coupon_code,
+                        amount_cents=amount, currency="USD",
+                        display_amount=f"${amount / 100:.2f}",
+                        reference=event.provider_sub_id,
+                        status="approved",
+                        receipt_no=await next_receipt_no(db, models),
+                        resolved_at=utcnow()))
+                    await db.flush()
             await create_notification(
                 db, models, user.id, "subscription_activated",
                 "Your subscription is active",
