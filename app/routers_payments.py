@@ -257,6 +257,9 @@ async def stripe_confirm(body: StripeConfirmBody, request: Request,
                "data": {"object": session}}
     normalized = cls.normalize_event("checkout.session.completed", payload)
     outcome = await apply_event(db, models, normalized)
+    # apply_event only flushes — commit, or the upgrade is rolled back
+    # when the request ends (the webhook endpoint commits the same way).
+    await db.commit()
     # Refresh the user so the returned plan is current.
     await db.refresh(user)
     return {"status": "ok", "applied": outcome.get("status"),
